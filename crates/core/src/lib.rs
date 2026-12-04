@@ -14,7 +14,7 @@ mod lead;
 pub use lead::{Lead, TALKING_MS};
 
 /// Version of the `words()` indexing scheme stored in saved positions.
-pub const WORDS_SCHEME: u32 = 1;
+pub const WORDS_SCHEME: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Slide {
@@ -44,15 +44,19 @@ pub struct Word {
 /// Indices of words that begin a sentence: the first word, words after a blank
 /// line, and capitalised/numeric/money words after `.`, `?` or `!` (not abbreviations).
 pub fn sentence_starts(text: &str, words: &[Word]) -> Vec<usize> {
-    const ABBREVIATIONS: [&str; 11] = [
-        "dr", "mr", "mrs", "ms", "st", "rev", "vs", "etc", "jr", "sr", "no",
+    const ABBREVIATIONS: [&str; 10] = [
+        "dr", "mr", "mrs", "ms", "st", "rev", "vs", "etc", "jr", "sr",
     ];
     if words.is_empty() {
         return Vec::new();
     }
     let mut starts = vec![0];
     for i in 1..words.len() {
-        let gap: String = text[words[i - 1].end..words[i].start]
+        // A [cue] in the gap is not script text: its punctuation and line
+        // breaks do not count (a placeholder keeps a cue alone on a line
+        // from reading as a blank line).
+        let gap: String = cue_re()
+            .replace_all(&text[words[i - 1].end..words[i].start], "x")
             .chars()
             .filter(|c| !matches!(c, ' ' | '\t' | '\r'))
             .collect();
@@ -61,9 +65,15 @@ pub fn sentence_starts(text: &str, words: &[Word]) -> Vec<usize> {
             .chars()
             .next()
             .is_some_and(|c| c.is_uppercase() || c.is_ascii_digit() || c == '$');
-        let ends = gap.contains(['.', '?', '!'])
-            && capital
-            && !ABBREVIATIONS.contains(&words[i - 1].text.as_str());
+        // "No. 5" is an abbreviation; "The answer is no." ends a sentence.
+        let prev = words[i - 1].text.as_str();
+        let abbreviation = if prev == "no" {
+            !gap.contains(['?', '!'])
+                && text[words[i].start..].starts_with(|c: char| c.is_ascii_digit())
+        } else {
+            ABBREVIATIONS.contains(&prev)
+        };
+        let ends = gap.contains(['.', '?', '!']) && capital && !abbreviation;
         if blank || ends {
             starts.push(i);
         }
@@ -658,18 +668,15 @@ impl Session {
         }
     }
     fn move_to(&mut self, i: usize) {
-        let paused = matches!(self.phase, Phase::Ready | Phase::Paused);
+        // Ready stays Ready (nothing was started) and Paused stays Paused.
+        let idle = matches!(self.phase, Phase::Ready | Phase::Paused).then_some(self.phase);
         let rolling = self.phase == Phase::Rolling;
         self.slide_index = i;
         self.tracker = Self::new_tracker(&self.script.slides[i].text, self.voice_resync);
         self.remaining_ms = self.countdown_ms;
         self.take += 1;
         self.resume = Phase::Reading;
-        self.phase = if paused {
-            Phase::Paused
-        } else {
-            Phase::Reading
-        };
+        self.phase = idle.unwrap_or(Phase::Reading);
         self.roll_ms = 0;
         self.clear_heard();
         self.lead.moved(&self.tracker);
@@ -736,6 +743,7 @@ impl Session {
         let paused_holding = self.phase == Phase::Paused && self.resume == Phase::Holding;
         let was_empty = self.tracker.words.is_empty();
         let old_id = self.slide().map(|s| s.id.clone());
+        let old_next = self.tracker.position.map_or(0, |p| p + 1);
         let anchor: Vec<_> = self
             .tracker
             .position
@@ -763,8 +771,12 @@ impl Session {
                 .filter(|(_, v)| *v == anchor)
                 .map(|(i, _)| i)
                 .collect();
-            if matches.len() == 1 {
-                self.tracker.seek(matches[0] + anchor.len());
+            // Words that repeat (a refrain): the copy nearest the old place.
+            if let Some(&m) = matches
+                .iter()
+                .min_by_key(|&&m| (m + anchor.len()).abs_diff(old_next))
+            {
+                self.tracker.seek(m + anchor.len());
             }
         }
         self.remaining_ms = self.countdown_ms;

@@ -40,42 +40,28 @@ pub fn run(state: Arc<AppState>) {
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
-            wide("RustyPrompter · PC companion").as_ptr(),
+            wide("RustyPrompter").as_ptr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             560,
-            370,
+            310,
             null_mut(),
             null_mut(),
             instance,
             null(),
         );
         if hwnd.is_null() {
-            error("Could not create the companion window.");
+            error("Could not create the window.");
             return;
         }
-        CreateWindowExW(
-            0,
-            wide("STATIC").as_ptr(),
-            wide("RustyPrompter\nWrite here. Read on your tablet.").as_ptr(),
-            WS_CHILD | WS_VISIBLE | 1,
-            25,
-            22,
-            490,
-            52,
-            hwnd,
-            10 as _,
-            instance,
-            null(),
-        );
         CreateWindowExW(
             0,
             wide("STATIC").as_ptr(),
             wide("").as_ptr(),
             WS_CHILD | WS_VISIBLE | 1,
             20,
-            93,
+            20,
             500,
             105,
             hwnd,
@@ -86,10 +72,10 @@ pub fn run(state: Arc<AppState>) {
         CreateWindowExW(
             0,
             wide("BUTTON").as_ptr(),
-            wide("Open script studio").as_ptr(),
+            wide("Open studio").as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             165,
-            212,
+            139,
             220,
             43,
             hwnd,
@@ -97,7 +83,7 @@ pub fn run(state: Arc<AppState>) {
             instance,
             null(),
         );
-        CreateWindowExW(0, wide("STATIC").as_ptr(), wide("Keep this window open while syncing.\nAllow Private networks if Windows Firewall asks.").as_ptr(), WS_CHILD | WS_VISIBLE | 1, 20, 273, 500, 45, hwnd, 12 as _, instance, null());
+        CreateWindowExW(0, wide("STATIC").as_ptr(), wide("Keep open to sync.\nIf Windows Firewall asks, allow Private networks.").as_ptr(), WS_CHILD | WS_VISIBLE | 1, 20, 200, 500, 45, hwnd, 12 as _, instance, null());
         SendMessageW(hwnd, WM_TIMER, 1, 0);
         SetTimer(hwnd, 1, 1500, None);
         ShowWindow(hwnd, SW_SHOW);
@@ -126,7 +112,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                     "Tablet connected"
                 };
                 let text = format!(
-                    "{}\nPairing code: {code}\n{linked}",
+                    "{}\nCode: {code}\n{linked}",
                     state.addresses().join("\n")
                 );
                 // Redraw the label only when what it says changed.

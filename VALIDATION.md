@@ -17,7 +17,7 @@ Two problems were reported: on long slides the highlight could leap far ahead, a
 
 ### Automated checks
 
-- **312 Rust tests** pass (core and companion), clippy clean. The existing guards still pass unchanged: far-jump tests, end-of-slide tests, back-resync tests, and the 64-event offline Vosk replay. 9 tests that pinned the old "wait for a repeat" behaviour were rewritten for the new rules.
+- **352 Rust tests** pass (core and companion), clippy clean. The existing guards still pass unchanged: far-jump tests, end-of-slide tests, back-resync tests, and the 64-event offline Vosk replay. 9 tests that pinned the old "wait for a repeat" behaviour were rewritten for the new rules.
 - **New simulator tests** (`crates/core/tests/following.rs`, seeded, 4 readings of the 600-word slide each): typical microphone (10% wrong words, 3% dropped, 0.3–0.6 s late): cursor on the word being said or up to 2 ahead 78% of the time, within one word 95%, 2+ words behind 5% (the old screen position: 89%), 4+ ahead 0.2%, biggest single step 8 words (old: 485). Also held to limits: fast (190 wpm) and slow (110 wpm) readers, a 40-word skip, re-reading a sentence, a 12-word ad-lib, clean and bad microphones.
 - **Fuzz tests**: random speech, seeks, retakes and slide changes never panic, never leave the range, and the cursor stays within 3 words of the heard words.
 
@@ -25,7 +25,7 @@ Two problems were reported: on long slides the highlight could leap far ahead, a
 
 The simulator's microphone is modelled on the recorded Vosk replay, but nothing below has been run on a device:
 
-- Galaxy S26 and Tab A7 Lite, and reading on the PC: the highlight sits on the word being said; if it trails or leads, the **Highlight runs ahead** setting corrects it (each device's recognizer is late by a different amount).
+- Galaxy S26 and Tab A7 Lite, and reading on the PC: the highlight sits on the word being said; if it trails or leads, the **Mic delay (s)** setting corrects it (each device's recognizer is late by a different amount).
 - A long real script with repeated phrases: no leap.
 - Skipping a paragraph and re-reading a sentence are still followed.
 
@@ -65,8 +65,8 @@ Run in the built-in browser on the real Dioxus/WASM bundle with the unshipped QA
 - Pedal tap started reading; a partial lit the heard dot, which went back to the listening pulse after it; `[unk]`-only speech neither moved the highlight nor lit the dot.
 - Mumbling without progress showed the lost-place hint with the next words; Dismiss hid it.
 - Bouncy clicker (25 down/up pairs in 1 s) advanced exactly one slide; Pedal hold retook the slide (new take, microphone reset); B paused.
-- Pre-roll 3 s: overlay "Starting in 3", "Take N", Start now and Cancel; the microphone stayed open and received one reset with the same take when the roll ended; the white sync flash showed for about 300 ms. Retake rolled again; Start now ended the roll with a reset and flash; Cancel paused and stopped the microphone; resuming rolled the full pre-roll again.
-- New settings saved to local storage with their defaults; turning on Script vocabulary sent the vocabulary JSON to the fake native host, turning it off sent an empty grammar.
+- Pre-roll 3 s (earlier UI wording; the overlay now has a single **Skip** button): overlay "Starting in 3", "Take N", Start now and Cancel; the microphone stayed open and received one reset with the same take when the roll ended; the white sync flash showed for about 300 ms. Retake rolled again; Start now ended the roll with a reset and flash; Cancel paused and stopped the microphone; resuming rolled the full pre-roll again.
+- New settings saved to local storage with their defaults; turning on Script-only vocabulary sent the vocabulary JSON to the fake native host, turning it off sent an empty grammar.
 - Earlier task checks (render rate on a 1000-word slide, real-keyboard keys and modifier passthrough, the non-native Preview key path, the "too large" vocabulary message, Studio estimates) were done when those features were built and are not repeated here.
 - Not checked in the browser: a lost-place hint on a slide with a [stage cue] (the QA library has no cues; the hint is built from word indices only).
 
@@ -88,7 +88,7 @@ Run in the built-in browser on the real Dioxus/WASM bundle with the unshipped QA
 - Tested the real shared tablet interface with a dedicated, unshipped adapter that supplies controlled Android-style speech/connection events. The Rust UI and engine themselves are unmodified.
 - Verified that completing slide one starts a five-second countdown; pausing holds it beyond five seconds; resuming advances to slide two and starts listening.
 - Verified queued PC edits remain outside the active take, then apply on Pause.
-- Verified final-slide completion stops listening and displays Finished.
+- Verified final-slide completion stops listening and displays Done.
 - Verified normal, horizontal, vertical and combined mirroring through the displayed transform state.
 - Verified a background-app event pauses reading and stops the audio request.
 - Checked tablet-sized layout at 600 × 960 CSS pixels and the default desktop layout.
@@ -119,7 +119,7 @@ These need real hardware (mostly the Galaxy Tab A7 Lite) and have not been run. 
 - **Volume keys** as remote: ignored by the app (normal volume) when the setting is off; Forward/Back only when it is on.
 - **Pre-roll**: the first words spoken right after the roll are not lost, and the spoken or heard "3-2-1" is never matched to the script; the first-use microphone permission prompt during the roll restarts the roll once allowed.
 - **Sync flash** clearly visible in footage from a separate camera.
-- **Script vocabulary (grammar) mode** on the A7 Lite with the bundled model: it builds, the recognizer build happens off the main thread (no UI freeze), switching it on/off and changing scripts restarts listening correctly, and the fallback message appears if the build fails.
+- **Script-only vocabulary (beta)** on the A7 Lite with the bundled model: it builds, the recognizer build happens off the main thread (no UI freeze), switching it on/off and changing scripts restarts listening correctly, and the fallback message appears if the build fails.
 - How Vosk actually speaks **years and large numbers** ("two thousand twenty four" vs "twenty twenty four", "fifteen hundred") against the number rules.
 - **Heard-dot render cost** on a 1000-word slide on the tablet (no visible lag while speaking).
 - A **30-minute remote-driven session** (clicker or pedal only, no touches).

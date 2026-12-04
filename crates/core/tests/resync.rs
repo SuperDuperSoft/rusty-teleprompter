@@ -333,3 +333,33 @@ fn idle_accept_clears_back_votes() {
     assert_eq!(t.position, Some(25));
     assert_eq!(t.last_outcome, Outcome::Pending);
 }
+
+/// A move back committed on a partial sets the whole utterance aside, its
+/// unstable newest word included. When the recognizer then corrects or
+/// withdraws that word, the words read before the move back must not carry
+/// the position forward again.
+#[test]
+fn corrected_newest_word_after_back_does_not_replay_the_utterance() {
+    for withdrawn in [false, true] {
+        let mut t = Tracker::new(TEXT);
+        let mut heard = format!("{S1} {S2} {S3}");
+        t.accept(&heard, false);
+        assert_eq!(t.position, Some(25));
+        for word in ["the", "river", "flows", "quietly", "past", "um"] {
+            heard = format!("{heard} {word}");
+            t.accept(&heard, false);
+        }
+        assert_eq!((t.position, t.last_outcome), (Some(4), Outcome::Back));
+        heard.truncate(heard.len() - " um".len());
+        if withdrawn {
+            t.accept(&heard, false);
+            assert_eq!(t.position, Some(4));
+        }
+        for (word, at) in [("the", 5), ("old", 6), ("stone", 7), ("mill", 8)] {
+            heard = format!("{heard} {word}");
+            t.accept(&heard, false);
+            assert_eq!(t.position, Some(at), "after '{word}' (withdrawn: {withdrawn})");
+            assert_eq!(t.last_outcome, Outcome::Advanced);
+        }
+    }
+}

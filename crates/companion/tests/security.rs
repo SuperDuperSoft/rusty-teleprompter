@@ -181,10 +181,33 @@ async fn wrong_codes_from_many_devices_replace_the_pairing_code() {
     // One-in-a-million: a fresh random code equal to the old one. Guessing
     // must have restarted either way, so the old code is tried only if it differs.
     let replaced = s.pairing.lock().unwrap().code.clone();
+    let old = json!({"code": code}).to_string().into_bytes();
+    let new = json!({"code": replaced}).to_string().into_bytes();
+    // Pairing now pauses for every address, even with the right code, so
+    // more addresses do not mean more guesses.
+    assert_eq!(send(s.clone(), "POST", "/api/pair", HOST, "192.168.1.100:5000", &json_type, old.clone()).await.0, 429);
+    assert_eq!(send(s.clone(), "POST", "/api/pair", HOST, "192.168.1.101:5000", &json_type, new.clone()).await.0, 429);
+    assert_eq!(s.pairing.lock().unwrap().code, replaced, "refused tries must not change the code");
+    // Once the pause is over the old code is dead and the new one pairs.
+    s.pairing.lock().unwrap().locked_until = None;
     if replaced != code {
-        let old = json!({"code": code}).to_string().into_bytes();
         assert_eq!(send(s.clone(), "POST", "/api/pair", HOST, "192.168.1.100:5000", &json_type, old).await.0, 403);
     }
+    assert_eq!(send(s, "POST", "/api/pair", HOST, "192.168.1.101:5000", &json_type, new).await.0, 200);
+}
+
+#[tokio::test]
+async fn disconnecting_all_tablets_ends_the_pairing_pause() {
+    let (_d, s) = setup();
+    let json_type = [("Content-Type", "application/json".to_string())];
+    let wrong = json!({"code": "wrong"}).to_string().into_bytes();
+    for n in 0..PAIRING_FAILURES_BEFORE_NEW_CODE {
+        let peer = format!("192.168.1.{}:5000", 20 + n);
+        assert_eq!(send(s.clone(), "POST", "/api/pair", HOST, &peer, &json_type, wrong.clone()).await.0, 403);
+    }
+    assert!(s.pairing.lock().unwrap().locked_until.is_some());
+    let cookie = [("Cookie", format!("rusty_editor={}", s.editor_key))];
+    assert_eq!(send(s.clone(), "POST", "/api/unpair", HOST, LOCAL, &cookie, vec![]).await.0, 200);
     let new = json!({"code": s.pairing.lock().unwrap().code.clone()}).to_string().into_bytes();
     assert_eq!(send(s, "POST", "/api/pair", HOST, "192.168.1.101:5000", &json_type, new).await.0, 200);
 }

@@ -33,8 +33,12 @@ pub const RECORDING_CHUNK_LIMIT: usize = 32_000_000;
 /// Most scripts one library holds. The whole library is saved and sent to
 /// tablets as one piece, so it must stay a reasonable size.
 pub const MAX_SCRIPTS: usize = 1_000;
-/// Wrong pairing codes (from all devices together) before a new code is made.
+/// Wrong pairing codes (from all devices together) before a new code is made
+/// and pairing pauses for a minute.
 pub const PAIRING_FAILURES_BEFORE_NEW_CODE: u32 = 10;
+/// How long pairing pauses after that many wrong codes.
+const PAIRING_PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
+const PAIRING_WAIT: &str = "Too many tries. Wait a minute.";
 /// How long a list of this PC's network addresses is reused.
 const ADDRESSES_FRESH: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -89,19 +93,25 @@ impl Store {
                 .map(|s| s.revision)
                 .unwrap_or(0);
             if script.revision != current {
-                return Err(ApiError(
-                    StatusCode::CONFLICT,
-                    "A newer version exists. Export your draft, then reload.".into(),
-                ));
+                // A retry of a save whose reply was lost: the same content is
+                // already stored, so answer with it instead of a conflict.
+                if let Some(stored) = library.scripts.iter().find(|s| s.id == script.id) {
+                    if stored.title == script.title && stored.slides == script.slides {
+                        return Ok(stored.clone());
+                    }
+                }
+                return Err(ApiError(StatusCode::CONFLICT, "A newer version exists.".into()));
             }
-            script.revision = current + 1;
+            // Never reused, even after a script is deleted and its id saved
+            // again, so an old copy can't pass the check above by coincidence.
+            script.revision = library.generation + 1;
             if let Some(old) = library.scripts.iter_mut().find(|s| s.id == script.id) {
                 *old = script.clone();
             } else {
                 if library.scripts.len() >= MAX_SCRIPTS {
                     return Err(ApiError(
                         StatusCode::UNPROCESSABLE_ENTITY,
-                        "This library is full (1,000 scripts). Delete a script you no longer need, then save again.".into(),
+                        "Library full (1,000 scripts). Delete one first.".into(),
                     ));
                 }
                 library.scripts.push(script.clone());
@@ -116,7 +126,8 @@ impl Store {
                 .map_err(internal)?;
         }
         write.commit().map_err(internal)?;
-        self.generation.store(generation, std::sync::atomic::Ordering::SeqCst);
+        // Two saves can finish out of order; the counter never goes back.
+        self.generation.fetch_max(generation, std::sync::atomic::Ordering::SeqCst);
         Ok(script)
     }
     pub fn delete(&self, id: &str, revision: u64) -> Result<(), ApiError> {
@@ -133,10 +144,7 @@ impl Store {
                 return Ok(());
             };
             if s.revision != revision {
-                return Err(ApiError(
-                    StatusCode::CONFLICT,
-                    "A newer version exists. Reload before deleting.".into(),
-                ));
+                return Err(ApiError(StatusCode::CONFLICT, "A newer version exists. Reload first.".into()));
             }
             library.scripts.retain(|s| s.id != id);
             library.generation += 1;
@@ -149,7 +157,8 @@ impl Store {
                 .map_err(internal)?;
         }
         write.commit().map_err(internal)?;
-        self.generation.store(generation, std::sync::atomic::Ordering::SeqCst);
+        // Two saves can finish out of order; the counter never goes back.
+        self.generation.fetch_max(generation, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
     pub fn pair(&self, token: &str) -> anyhow::Result<()> {
@@ -209,7 +218,7 @@ pub fn validate(script: &Script) -> Result<(), ApiError> {
         || script.slides.iter().map(|s| s.text.len()).sum::<usize>() > 1_000_000;
     let unique: std::collections::HashSet<_> = script.slides.iter().map(|s| &s.id).collect();
     if invalid || unique.len() != script.slides.len() {
-        return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, "Use unique slide IDs, a script title under 200 characters, and at most 100,000 characters per slide.".into()));
+        return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, "Needs a title (max 200 characters), unique slide IDs, and at most 100,000 characters per slide.".into()));
     }
     Ok(())
 }
@@ -228,7 +237,7 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
     eprintln!("RustyPrompter storage error: {e}");
     ApiError(
         StatusCode::INTERNAL_SERVER_ERROR,
-        "Could not access the local script database.".into(),
+        "Script database error.".into(),
     )
 }
 
@@ -243,6 +252,8 @@ pub struct Pairing {
     attempts: HashMap<String, Vec<Instant>>,
     /// Wrong codes since the code was last changed, from every device.
     failures: u32,
+    /// Pairing is paused for every device until then.
+    pub locked_until: Option<Instant>,
 }
 pub struct AppState {
     pub store: Store,
@@ -279,6 +290,7 @@ impl AppState {
                 code: pairing_code(),
                 attempts: HashMap::new(),
                 failures: 0,
+                locked_until: None,
             }),
             tablets: Mutex::new(HashMap::new()),
             web,
@@ -426,7 +438,7 @@ async fn known_host(request: Request<Body>, next: Next) -> Response {
     if !headers_ok || !target_ok {
         return ApiError(
             StatusCode::FORBIDDEN,
-            "Open RustyPrompter using this PC's address, not a website name.".into(),
+            "Use this PC's address, not a website name.".into(),
         )
         .into_response();
     }
@@ -492,7 +504,7 @@ fn editor(peer: SocketAddr, headers: &HeaderMap, state: &AppState) -> Result<(),
     if !peer.ip().is_loopback() || !cookie.is_some_and(|v| equal(v, &state.editor_key)) {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
-            "Open the editor using RustyPrompter.exe on this PC.".into(),
+            "Open the editor from RustyPrompter on this PC.".into(),
         ));
     }
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
@@ -554,8 +566,7 @@ async fn index(
     let html = read_file(state.web.join("index.html")).await.ok_or_else(|| {
         ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
-            "The bundled interface is missing. Extract all files from the Windows ZIP together."
-                .into(),
+            "Interface files missing. Extract the whole ZIP.".into(),
         )
     })?;
     Ok(([("Content-Type", "text/html; charset=utf-8")], html).into_response())
@@ -568,7 +579,7 @@ async fn asset(
     if !peer.ip().is_loopback() {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
-            "Editor assets are local to this PC".into(),
+            "Editor assets are local to this PC.".into(),
         ));
     }
     // Only plain names below web/assets. Joining an absolute path ("C:/...",
@@ -720,7 +731,7 @@ async fn save_recording(
                 // Remove whatever part of the chunk was written, so sending
                 // it again cannot leave a duplicated piece inside the video.
                 let _ = handle.set_len(start);
-                return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the recording. Is the disk full?".into()));
+                return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the recording. Disk full?".into()));
             }
             Ok(())
         };
@@ -789,32 +800,31 @@ async fn pair(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     {
         let mut pairing = state.pairing.lock().unwrap();
+        // Checked first and for every address: this is what caps guessing
+        // from many devices, or from one that keeps changing its address.
+        if pairing.locked_until.is_some_and(|t| Instant::now() < t) {
+            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, PAIRING_WAIT.into()));
+        }
         pairing
             .attempts
             .retain(|_, v| v.last().is_some_and(|t| t.elapsed().as_secs() < 60));
         let history = pairing.attempts.entry(peer.ip().to_string()).or_default();
         history.retain(|t| t.elapsed().as_secs() < 60);
         if history.len() >= 6 {
-            return Err(ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Wait a minute before trying again.".into(),
-            ));
+            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, PAIRING_WAIT.into()));
         }
         history.push(Instant::now());
         if body.code.len() > 20 || !equal(body.code.trim(), &pairing.code) {
-            // The per-device limit above does not stop many devices (or one
-            // changing its address) from guessing, so after enough wrong
-            // codes in total the code is replaced. The window and the editor
-            // show the new one within a couple of seconds.
+            // After enough wrong codes in total the code is replaced and
+            // pairing pauses. The window and the editor show the new code
+            // within a couple of seconds.
             pairing.failures += 1;
             if pairing.failures >= PAIRING_FAILURES_BEFORE_NEW_CODE {
                 pairing.code = pairing_code();
                 pairing.failures = 0;
+                pairing.locked_until = Some(Instant::now() + PAIRING_PAUSE);
             }
-            return Err(ApiError(
-                StatusCode::FORBIDDEN,
-                "Pairing code does not match.".into(),
-            ));
+            return Err(ApiError(StatusCode::FORBIDDEN, "Wrong pairing code.".into()));
         }
     }
     let token = secret();
@@ -842,6 +852,7 @@ async fn unpair(
         let mut pairing = state.pairing.lock().unwrap();
         pairing.code = pairing_code();
         pairing.failures = 0;
+        pairing.locked_until = None;
     }
     Ok(Json(serde_json::json!({"ok":true})))
 }

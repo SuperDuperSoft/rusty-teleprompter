@@ -47,7 +47,7 @@ async fn main() {
         return;
     }
     if let Err(e) = run().await {
-        #[cfg(windows)] window::error(&format!("RustyPrompter could not start.\n\n{e:#}\n\nIf it is already running, close the other companion window first."));
+        #[cfg(windows)] window::error(&format!("RustyPrompter could not start.\n\n{e:#}\n\nAlready running? Close the other window."));
         #[cfg(not(windows))]
         eprintln!("{e:#}");
     }

@@ -237,3 +237,77 @@ fn kept_alignment_tables_stay_out_of_debug_output() {
     let shown = format!("{t:?}");
     assert!(shown.len() < 30_000, "Debug output is {} bytes", shown.len());
 }
+
+/// Changing slide before the first Start is not a pause: the take was never
+/// started, so the session stays Ready (as seek and retake leave it).
+#[test]
+fn slide_navigation_before_start_stays_ready() {
+    let mut s = Session::new(script(&["One two three", "Four five six", "Seven eight nine"]));
+    s.next();
+    assert_eq!((s.slide_index, s.phase), (1, Phase::Ready));
+    s.previous();
+    assert_eq!((s.slide_index, s.phase), (0, Phase::Ready));
+    s.jump(2);
+    assert_eq!((s.slide_index, s.phase), (2, Phase::Ready));
+    s.restart();
+    assert_eq!((s.slide_index, s.phase), (0, Phase::Ready));
+    // A real pause is kept, and a running take keeps running.
+    s.start();
+    s.pause();
+    s.next();
+    assert_eq!((s.slide_index, s.phase), (1, Phase::Paused));
+    s.start();
+    s.next();
+    assert_eq!((s.slide_index, s.phase), (2, Phase::Reading));
+}
+
+#[test]
+fn navigation_before_start_still_gets_the_pre_roll() {
+    let mut s = Session::new(two());
+    s.configure(&Settings { pre_roll_secs: 3.0, ..Settings::default() });
+    s.next();
+    assert_eq!(s.phase, Phase::Ready);
+    s.start();
+    assert_eq!((s.phase, s.roll_ms), (Phase::Rolling, 3000));
+}
+
+const REFRAIN: &str =
+    "Thank God for the grace. Thank God for the people. Thank God for this church.";
+
+/// An edit elsewhere must not lose the place on a slide whose words repeat.
+#[test]
+fn revision_keeps_the_place_in_a_refrain() {
+    let mut s = Session::new(script(&[REFRAIN, "This is the next slide"]));
+    s.start();
+    s.seek(8);
+    s.pause();
+    let mut change = script(&[REFRAIN, "This is the edited slide"]);
+    change.revision = 2;
+    assert!(s.apply_revision(change));
+    assert_eq!((s.slide_index, s.tracker.position), (0, Some(7)));
+    // Also within the first words, where the anchor is a single common word.
+    s.seek(6);
+    let mut change = script(&[REFRAIN, "This is the slide"]);
+    change.revision = 3;
+    assert!(s.apply_revision(change));
+    assert_eq!(s.tracker.position, Some(5));
+    s.seek(1);
+    let mut change = script(&[REFRAIN, "The slide"]);
+    change.revision = 4;
+    assert!(s.apply_revision(change));
+    assert_eq!(s.tracker.position, Some(0));
+}
+
+/// A slide of one repeated word, read to its end: a revision during the
+/// paused countdown waits on the next slide, as for any other slide.
+#[test]
+fn revision_after_a_finished_refrain_slide_waits_on_the_next_slide() {
+    let mut s = Session::new(script(&["amen amen amen amen", "This is the next slide"]));
+    s.start();
+    s.seek(4);
+    s.pause();
+    let mut change = script(&["amen amen amen amen", "This is the edited slide"]);
+    change.revision = 2;
+    assert!(s.apply_revision(change));
+    assert_eq!((s.slide_index, s.tracker.position), (1, None));
+}

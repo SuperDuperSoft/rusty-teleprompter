@@ -82,8 +82,8 @@ class MainActivity : Activity() {
     @Volatile private var epoch = 0
     private var retry = 1000L
     @Volatile private var voiceReady = false
-    @Volatile private var voiceStatus = "Preparing offline voice model…"
-    @Volatile private var connection = "Not paired · scripts work offline"
+    @Volatile private var voiceStatus = "Loading voice model…"
+    @Volatile private var connection = "Not paired"
 
     @android.annotation.SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -107,6 +107,8 @@ class MainActivity : Activity() {
                     return try { WebResourceResponse(mime, if (mime.startsWith("text/") || mime == "application/javascript") "utf-8" else null, assets.open("web/$path")) }
                     catch (_: Exception) { WebResourceResponse("text/plain", "utf-8", 404, "Not found", emptyMap(), ByteArrayInputStream(byteArrayOf())) }
                 }
+                // The renderer died: restart the activity, whose onPause saves a recording in progress.
+                override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean { destroyed = true; recreate(); return true }
             }
         }
         root.setBackgroundColor(Color.rgb(16,24,23))
@@ -128,7 +130,7 @@ class MainActivity : Activity() {
     // never offers its pairing token to whatever owns the saved address.
     override fun onStart(){super.onStart();started=true;retry=1000;connect()}
     // The UI uploads tablet edits (with the token) only while it is told "Connected", so say the link is down.
-    override fun onStop(){started=false;epoch++;socket?.close();socket=null;if(connection.startsWith("Connect"))connection("PC offline · reading works offline");super.onStop()}
+    override fun onStop(){started=false;epoch++;socket?.close();socket=null;if(connection.startsWith("Connect"))connection("PC offline");super.onStop()}
     inner class Bridge {
         @JavascriptInterface fun initialState(): String {
             val library = try { JSONObject(readLibrary()) } catch (_: Exception) { JSONObject.NULL }
@@ -179,6 +181,8 @@ class MainActivity : Activity() {
         if(!prompting||key==null||event.isCtrlPressed||event.isAltPressed||event.isMetaPressed||(event.action!=KeyEvent.ACTION_DOWN&&event.action!=KeyEvent.ACTION_UP))return super.dispatchKeyEvent(event)
         emit(JSONObject().put("type","key").put("key",key).put("down",event.action==KeyEvent.ACTION_DOWN).put("repeat",event.repeatCount>0));return true
     }
+    /** Back during a take goes to Rust (pause, then script list) instead of leaving the app. */
+    @Deprecated("Deprecated in Java") override fun onBackPressed(){ if(prompting) emit(JSONObject().put("type","back")) else @Suppress("DEPRECATION") super.onBackPressed() }
     private fun jsonPref(name:String):Any = try { JSONObject(prefs.getString(name,"{}") ?: "{}") } catch(_:Exception){JSONObject()}
     private fun emit(event:JSONObject) { main.post { if(!destroyed&&::web.isInitialized) web.evaluateJavascript("window.__rustyEvents=window.__rustyEvents||[];window.__rustyEvents.push(JSON.parse(${JSONObject.quote(event.toString())}));",null) } }
     private fun connection(message:String){connection=message;emit(JSONObject().put("type","connection").put("message",message))}
@@ -206,8 +210,8 @@ class MainActivity : Activity() {
             val event=try{
                 val(code,text)=device("PUT","/api/device/scripts/"+java.net.URLEncoder.encode(id,"UTF-8"),script.toString())
                 if(code in 200..299)JSONObject().put("type","push_ok").put("id",id).put("revision",JSONObject(text).getLong("revision"))
-                else JSONObject().put("type","push_error").put("id",id).put("status",code).put("message",if(code==401)"Pairing expired · connect to PC again" else detail(text,"Could not sync with the PC."))
-            }catch(e:Exception){JSONObject().put("type","push_error").put("id",id).put("message","Could not reach the PC. Edits stay on this tablet and sync later.")}
+                else JSONObject().put("type","push_error").put("id",id).put("status",code).put("message",if(code==401)"Pairing expired · pair again" else detail(text,"Sync failed."))
+            }catch(e:Exception){JSONObject().put("type","push_error").put("id",id).put("message","PC unreachable. Edits kept here, sync later.")}
             emit(event)
         }
     }
@@ -216,8 +220,8 @@ class MainActivity : Activity() {
             val event=try{
                 val(code,text)=device("DELETE","/api/device/scripts/"+java.net.URLEncoder.encode(id,"UTF-8")+"?revision=$revision",null)
                 if(code in 200..299)JSONObject().put("type","delete_ok").put("id",id)
-                else JSONObject().put("type","error").put("message",detail(text,"Could not delete on the PC."))
-            }catch(e:Exception){JSONObject().put("type","error").put("message","Could not reach the PC.")}
+                else JSONObject().put("type","error").put("message",detail(text,"Delete failed on PC."))
+            }catch(e:Exception){JSONObject().put("type","error").put("message","PC unreachable.")}
             emit(event)
         }
     }
@@ -226,38 +230,38 @@ class MainActivity : Activity() {
         worker.execute{try{val(code,text)=device("GET","/api/library",null);if(code in 200..299)saveLibrary(JSONObject(text))}catch(_:Exception){}}
     }
     private fun pair(raw:String,code:String){
-        epoch++;socket?.close();socket=null;connection("Connecting to PC…")
+        epoch++;socket?.close();socket=null;connection("Connecting…")
         worker.execute{
             try{
                 val address=if(raw.contains("://"))raw.trim().trimEnd('/')else"http://${raw.trim().trimEnd('/')}"
-                val uri=URI(address);require(uri.scheme in listOf("http","https")&&!uri.host.isNullOrBlank()&&uri.userInfo==null&&uri.query==null&&uri.fragment==null&&uri.path.isNullOrEmpty()){"Use the PC address shown in RustyPrompter."}
+                val uri=URI(address);require(uri.scheme in listOf("http","https")&&!uri.host.isNullOrBlank()&&uri.userInfo==null&&uri.query==null&&uri.fragment==null&&uri.path.isNullOrEmpty()){"Use the address shown on the PC."}
                 val endpoint=URI(uri.scheme,null,uri.host,if(uri.port<0)8766 else uri.port,null,null,null).toString()
                 val request=URI("$endpoint/api/pair").toURL().openConnection()as HttpURLConnection
                 val value:JSONObject
-                try{request.requestMethod="POST";request.connectTimeout=7000;request.readTimeout=7000;request.doOutput=true;request.setRequestProperty("Content-Type","application/json");request.outputStream.use{it.write(JSONObject().put("code",code).toString().toByteArray())};val ok=request.responseCode in 200..299;val text=(if(ok)request.inputStream else request.errorStream)?.bufferedReader()?.use{it.readText()}?:"";require(ok){detail(text,"Could not pair with PC")};value=try{JSONObject(text).also{it.getString("token");it.getJSONArray("scripts")}}catch(_:org.json.JSONException){throw IllegalArgumentException("That address is not a RustyPrompter PC.")}}finally{request.disconnect()}
+                try{request.requestMethod="POST";request.connectTimeout=7000;request.readTimeout=7000;request.doOutput=true;request.setRequestProperty("Content-Type","application/json");request.outputStream.use{it.write(JSONObject().put("code",code).toString().toByteArray())};val ok=request.responseCode in 200..299;val text=(if(ok)request.inputStream else request.errorStream)?.bufferedReader()?.use{it.readText()}?:"";require(ok){detail(text,"Pairing failed.")};value=try{JSONObject(text).also{it.getString("token");it.getJSONArray("scripts")}}catch(_:org.json.JSONException){throw IllegalArgumentException("Not a RustyPrompter PC.")}}finally{request.disconnect()}
                 saveLibrary(value);prefs.edit().putString("endpoint",endpoint).putString("token",value.getString("token")).apply()
                 main.post{if(!destroyed){retry=1000;connect();emit(JSONObject().put("type","paired"))}}
-            }catch(e:Exception){main.post{if(!destroyed){connect();emit(JSONObject().put("type","pair_error").put("message","${e.message?:"Could not reach the PC."}\nCheck Wi-Fi and Windows Firewall."))}}}
+            }catch(e:Exception){main.post{if(!destroyed){connect();emit(JSONObject().put("type","pair_error").put("message",when(e){is IllegalArgumentException->e.message?:"Pairing failed.";is java.net.URISyntaxException->"Check the PC address.";else->"PC unreachable. Check Wi-Fi."}))}}}
         }
     }
     private fun connect(){
         if(destroyed||!started)return
         val endpoint=prefs.getString("endpoint","").orEmpty();val token=prefs.getString("token","").orEmpty();epoch++;val generation=epoch;socket?.close();socket=null
-        if(endpoint.isEmpty()||token.isEmpty()){connection("Not paired · scripts work offline");return}
-        connection("Connecting to PC…")
+        if(endpoint.isEmpty()||token.isEmpty()){connection("Not paired");return}
+        connection("Connecting…")
         val client=object:WebSocketClient(URI(endpoint.replaceFirst("http","ws")+"/ws"),mapOf("Authorization" to "Bearer $token")){
-            override fun onOpen(handshake:ServerHandshake?){main.post{if(generation==epoch){retry=1000;connection("Connected to PC")}}}
-            override fun onMessage(message:String?){if(generation!=epoch||message==null)return;try{val value=JSONObject(message);if(value.optString("type")=="library")saveLibrary(value)}catch(_:Exception){connection("Sync failed · cached scripts retained")}}
-            override fun onClose(code:Int,reason:String?,remote:Boolean){main.post{if(generation!=epoch||destroyed)return@post;if(code==4401||reason.orEmpty().contains("401")||reason.orEmpty().contains("403")){connection("Pairing expired · connect to PC again")}else{connection("PC offline · reading works offline");val delay=retry;retry=(retry*2).coerceAtMost(30000);main.postDelayed({if(generation==epoch&&!destroyed)connect()},delay)}}}
+            override fun onOpen(handshake:ServerHandshake?){if(generation!=epoch){close();return};main.post{if(generation==epoch){retry=1000;connection("Connected to PC")}}}
+            override fun onMessage(message:String?){if(generation!=epoch){close();return};if(message==null)return;try{val value=JSONObject(message);if(value.optString("type")=="library")saveLibrary(value)}catch(_:Exception){connection("Sync failed · using saved scripts")}}
+            override fun onClose(code:Int,reason:String?,remote:Boolean){main.post{if(generation!=epoch||destroyed)return@post;if(code==4401||Regex("^Invalid status code received: 40[13]\\b").containsMatchIn(reason.orEmpty())){connection("Pairing expired · pair again")}else{connection("PC offline");val delay=retry;retry=(retry*2).coerceAtMost(30000);main.postDelayed({if(generation==epoch&&!destroyed)connect()},delay)}}}
             override fun onError(error:Exception?){}
         }
         client.setConnectionLostTimeout(15);socket=client
-        try{client.connect()}catch(_:Exception){connection("Could not connect to PC");main.postDelayed({if(generation==epoch&&!destroyed)connect()},3000)}
+        try{client.connect()}catch(_:Exception){connection("PC offline");main.postDelayed({if(generation==epoch&&!destroyed)connect()},3000)}
     }
     private fun loadModel(){audioWorker.execute{try{
         val folder=modelFolder();val marker=File(folder,".complete");if(!marker.exists()){copyAssets("model-en-us",folder);marker.writeText("1")}
-        val loaded=Model(folder.absolutePath);main.post{if(destroyed)loaded.close()else{model=loaded;voiceReady=true;voiceStatus="Offline voice model ready";emit(JSONObject().put("type","voice").put("ready",true).put("message",voiceStatus))}}
-    }catch(error:Throwable){main.post{voiceStatus="Offline voice model could not load. Close other apps and reopen RustyPrompter.";emit(JSONObject().put("type","voice").put("ready",false).put("message",voiceStatus))}}}}
+        val loaded=Model(folder.absolutePath);main.post{if(destroyed)loaded.close()else{model=loaded;voiceReady=true;voiceStatus="Voice ready";emit(JSONObject().put("type","voice").put("ready",true).put("message",voiceStatus))}}
+    }catch(error:Throwable){main.post{voiceStatus="Voice model failed. Reopen the app.";emit(JSONObject().put("type","voice").put("ready",false).put("message",voiceStatus))}}}}
     private fun copyAssets(path:String,target:File){val names=assets.list(path).orEmpty();if(names.isEmpty())assets.open(path).use{source->target.outputStream().use{source.copyTo(it)}}else{target.mkdirs();for(name in names)copyAssets("$path/$name",File(target,name))}}
     private fun modelFolder()=File(filesDir,"vosk-model-en-us-0.15")
     private fun startAudio(){
@@ -266,7 +270,7 @@ class MainActivity : Activity() {
         stopAudio(false);val generation=++audioGeneration;building=generation;val loaded=model;val words=grammar
         // A 3000-word grammar compiles slowly, so the recognizer is built off the main thread.
         audioWorker.execute{
-            val built=try{buildRecognizer(loaded,words)}catch(e:Exception){main.post{audioFailed(generation,e.message?:"Could not open microphone")};return@execute}
+            val built=try{buildRecognizer(loaded,words)}catch(e:Exception){main.post{audioFailed(generation,e.message?:"Mic unavailable")};return@execute}
             main.post{
                 if(generation!=audioGeneration||!wantedAudio||destroyed){built.close();return@post}
                 recognizer=built;listen(generation,built)
@@ -279,7 +283,7 @@ class MainActivity : Activity() {
             val graph=File(modelFolder(),"graph")
             if(File(graph,"Gr.fst").exists()&&File(graph,"HCLr.fst").exists())try{return Recognizer(loaded,16000f,words)}catch(_:Exception){}
             main.post{if(grammar==words)grammar=null}
-            emit(JSONObject().put("type","grammar_error").put("message","Script vocabulary is not supported by this voice model. Using full vocabulary."))
+            emit(JSONObject().put("type","grammar_error").put("message","Script vocabulary unsupported. Using full vocabulary."))
         }
         return Recognizer(loaded,16000f)
     }
@@ -290,9 +294,9 @@ class MainActivity : Activity() {
             override fun onPartialResult(hypothesis:String?)=result(hypothesis,false)
             override fun onResult(hypothesis:String?)=result(hypothesis,true)
             override fun onFinalResult(hypothesis:String?)=result(hypothesis,true)
-            override fun onError(exception:Exception?)=audioFailed(generation,exception?.message?:"Microphone unavailable")
-            override fun onTimeout()=audioFailed(generation,"Listening stopped. Tap Resume to restart.")
-        })}catch(e:Exception){audioFailed(generation,e.message?:"Could not open microphone")}
+            override fun onError(exception:Exception?)=audioFailed(generation,exception?.message?:"Mic unavailable")
+            override fun onTimeout()=audioFailed(generation,"Mic stopped. Tap Resume.")
+        })}catch(e:Exception){audioFailed(generation,e.message?:"Mic unavailable")}
     }
     /** Restart a failed recognizer with backoff (500/1000/2000 ms). False once the retries are used up. */
     private fun retryAudio():Boolean{
@@ -430,9 +434,9 @@ class MainActivity : Activity() {
         val wanted = if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
         val ids = manager.cameraIdList
         val id = ids.firstOrNull { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == wanted } ?: ids.firstOrNull()
-        if (id == null) { cameraFailed("No camera found on this device."); return }
+        if (id == null) { cameraFailed("No camera found."); return }
         val info = manager.getCameraCharacteristics(id)
-        val map = info.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: run { cameraFailed("This camera can't record video."); return }
+        val map = info.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: run { cameraFailed("Camera can't record video."); return }
         val size = pickSize(map)
         videoSize = size
         sensorOrientation = info.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
@@ -449,8 +453,8 @@ class MainActivity : Activity() {
                     cameraEvent(JSONObject().put("state", "open").put("front", lensFront))
                 } catch (e: Exception) { cameraFailed(e.message ?: "Camera problem") }
             }
-            override fun onDisconnected(device: CameraDevice) { device.close(); if (generation == cameraGeneration) cameraFailed("The camera was taken by another app.") }
-            override fun onError(device: CameraDevice, error: Int) { device.close(); if (generation == cameraGeneration) cameraFailed("Could not open the camera. Close other camera apps and try again.") }
+            override fun onDisconnected(device: CameraDevice) { device.close(); if (generation == cameraGeneration) cameraFailed("Camera taken by another app.") }
+            override fun onError(device: CameraDevice, error: Int) { device.close(); if (generation == cameraGeneration) cameraFailed("Camera busy. Close other camera apps.") }
         }, cameraHandler)
     }
     private fun session(surfaces: List<Surface>, template: Int, ready: () -> Unit) {
@@ -472,7 +476,7 @@ class MainActivity : Activity() {
                     ready()
                 } catch (e: Exception) { cameraFailed(e.message ?: "Camera problem") }
             }
-            override fun onConfigureFailed(created: CameraCaptureSession) { if (token == sessionToken && generation == cameraGeneration) cameraFailed("This camera can't show and record at the same time.") }
+            override fun onConfigureFailed(created: CameraCaptureSession) { if (token == sessionToken && generation == cameraGeneration) cameraFailed("Camera can't preview and record together.") }
         }
         val executor = java.util.concurrent.Executor { command -> cameraHandler?.post(command) }
         device.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, surfaces.map { OutputConfiguration(it) }, executor, callback))
@@ -493,7 +497,7 @@ class MainActivity : Activity() {
             put(MediaStore.Video.Media.IS_PENDING, 1)
         }
         val uri = contentResolver.insert(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
-            ?: run { cameraEvent(JSONObject().put("state", "error").put("message", "Could not create the video file. Is storage full?")); return }
+            ?: run { cameraEvent(JSONObject().put("state", "error").put("message", "Could not create video file. Check storage.")); return }
         recordingUri = uri; recordingName = "$name.mp4"
         try {
             val file = contentResolver.openFileDescriptor(uri, "w") ?: throw IllegalStateException("Could not create the video file.")
@@ -515,6 +519,9 @@ class MainActivity : Activity() {
                 setVideoEncoder(MediaRecorder.VideoEncoder.H264)
                 if (audio) { setAudioEncoder(MediaRecorder.AudioEncoder.AAC); setAudioEncodingBitRate(192_000); setAudioSamplingRate(48_000); setAudioChannels(1) }
                 setOrientationHint(hint)
+                // A recorder that dies or hits the file-size cap mid-take: save what there is and say so.
+                setOnErrorListener { _, _, _ -> onCamera { if (recorder === created) { stopRecording(); startPreview(); cameraEvent(JSONObject().put("state", "error").put("message", "Recording stopped. Check storage.")) } } }
+                setOnInfoListener { _, what, _ -> if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED || what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) onCamera { if (recorder === created) { stopRecording(); startPreview() } } }
                 prepare()
             }
             session(listOf(surface, created.surface), CameraDevice.TEMPLATE_RECORD) {
@@ -558,6 +565,6 @@ class MainActivity : Activity() {
     }
     override fun onResume(){super.onResume();foreground=true;if(wantedAudio)startAudio();if(wantedCamera&&!cameraPrompt)cameraOpen(cameraFront)}
     override fun onPause(){foreground=false;stopAudio(!(permissionPrompt||cameraPrompt));emit(JSONObject().put("type","pause"));if(wantedCamera&&!cameraPrompt)cameraSuspend();super.onPause()}
-    override fun onRequestPermissionsResult(code:Int,permissions:Array<out String>,results:IntArray){super.onRequestPermissionsResult(code,permissions,results);if(code==102){cameraPrompt=false;if(results.isEmpty()){if(wantedCamera&&foreground)main.post{cameraOpen(cameraFront)};return};if(wantedAudio&&foreground)startAudio();if(permissions.indexOf(Manifest.permission.CAMERA).let{it>=0&&results[it]==PackageManager.PERMISSION_GRANTED}){if(wantedCamera)cameraOpen(cameraFront)}else{wantedCamera=false;cameraEvent(JSONObject().put("state","error").put("message","Allow camera access in Android settings to record yourself."))}};if(code==101){permissionPrompt=false;if(results.firstOrNull()==PackageManager.PERMISSION_GRANTED){wantedAudio=true;emit(JSONObject().put("type","permission_granted"));startAudio()}else{stopAudio();emit(JSONObject().put("type","audio_error").put("message","Allow microphone access in Android settings to follow your voice. Manual scrolling and Next still work."))}}}
+    override fun onRequestPermissionsResult(code:Int,permissions:Array<out String>,results:IntArray){super.onRequestPermissionsResult(code,permissions,results);if(code==102){cameraPrompt=false;if(results.isEmpty()){if(wantedCamera&&foreground)main.post{cameraOpen(cameraFront)};return};if(wantedAudio&&foreground)startAudio();if(permissions.indexOf(Manifest.permission.CAMERA).let{it>=0&&results[it]==PackageManager.PERMISSION_GRANTED}){if(wantedCamera)cameraOpen(cameraFront)}else{wantedCamera=false;cameraEvent(JSONObject().put("state","error").put("message","Allow camera access in Android settings."))}};if(code==101){permissionPrompt=false;if(results.firstOrNull()==PackageManager.PERMISSION_GRANTED){wantedAudio=true;emit(JSONObject().put("type","permission_granted"));startAudio()}else{stopAudio();emit(JSONObject().put("type","audio_error").put("message","Allow microphone access in Android settings."))}}}
     override fun onDestroy(){destroyed=true;epoch++;socket?.close();stopAudio();wantedCamera=false;onCamera{stopRecording();closeDevice()};cameraThread?.quitSafely();val loaded=model;model=null;worker.shutdown();disk.shutdown();audioWorker.execute{loaded?.close()};audioWorker.shutdown();if(::web.isInitialized){web.removeJavascriptInterface("RustyNative");web.destroy()};super.onDestroy()}
 }

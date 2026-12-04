@@ -1,5 +1,5 @@
 from pathlib import Path
-import json,subprocess,zipfile
+import hashlib,json,subprocess,tempfile,zipfile
 from task import ROOT
 
 dist=ROOT/'dist';shared=ROOT.parent/'.tools'
@@ -25,7 +25,14 @@ with zipfile.ZipFile(dist/'RustyPrompter-Source.zip')as archive:
 # The signing key and its backup are private: they must never sit beside the files that get shared.
 private=[path.name for path in dist.rglob('*') if path.is_file() and ('signing-backup' in path.name.lower() or path.suffix.lower() in ('.jks','.keystore'))]
 assert not private,'Move private signing files out of dist before sharing it: '+', '.join(private)
-smoke=json.loads((shared/'rustyprompter/packaged-smoke.json').read_text());assert smoke['ok']
+exe=dist/'RustyPrompter/RustyPrompter.exe'
+with zipfile.ZipFile(dist/'RustyPrompter-Windows.zip')as archive:
+    assert hashlib.sha256(archive.read('RustyPrompter/RustyPrompter.exe')).digest()==hashlib.sha256(exe.read_bytes()).digest(),'dist/RustyPrompter does not match RustyPrompter-Windows.zip; rebuild'
+with tempfile.TemporaryDirectory()as folder:
+    report_file=Path(folder)/'self-test.json'
+    subprocess.run([str(exe),'--self-test',str(report_file)],check=True,timeout=120)
+    smoke=json.loads(report_file.read_text())
+assert smoke.get('ok'),smoke.get('error','packaged self-test failed')
 report={'apkSignature':'verified','offlineDioxusBundle':'verified','bundledModelAndNativeLibraries':'verified','nativeWindowsSmoke':'passed','privateSigningMaterialExcludedFromSource':True,'unshippedFixtureAdapterExcluded':True}
 (dist/'VERIFICATION.json').write_text(json.dumps(report,indent=2))
 print(json.dumps(report,indent=2))

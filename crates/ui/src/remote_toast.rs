@@ -11,15 +11,15 @@ pub fn remote_toast_text(
 ) -> Option<String> {
     let was_idle = matches!(before.0, Phase::Ready | Phase::Paused | Phase::Finished);
     let text = match action {
-        RemoteAction::Retake => format!("Retake · take {take}"),
-        RemoteAction::BackSentence => "Sentence back".into(),
-        _ if after.0 == Phase::Finished && before.0 != Phase::Finished => "Finished".into(),
+        RemoteAction::Retake => format!("Take {take}"),
+        RemoteAction::BackSentence => "↶ Sentence".into(),
+        _ if after.0 == Phase::Finished && before.0 != Phase::Finished => "Done".into(),
         _ if after.0 == Phase::Paused && before.0 != Phase::Paused => "Paused".into(),
         // A slide change from a live (or paused-holding) slide is "Next";
         // Read again from Finished also moves the slide but is a start.
         _ if after.1 != before.1 && before.0 != Phase::Finished => "Next ›".into(),
         _ if was_idle && after.0.running() => "Start".into(),
-        _ if before.0 == Phase::Rolling && after.0 == Phase::Reading => "Start now".into(),
+        _ if before.0 == Phase::Rolling && after.0 == Phase::Reading => "Skip".into(),
         _ => return None,
     };
     Some(text)
@@ -42,10 +42,10 @@ mod tests {
         assert_eq!(t(Toggle, (Finished, 3), (Rolling, 0)).as_deref(), Some("Start"));
         assert_eq!(t(Toggle, (Reading, 1), (Paused, 1)).as_deref(), Some("Paused"));
         assert_eq!(t(Toggle, (Rolling, 1), (Paused, 1)).as_deref(), Some("Paused"));
-        assert_eq!(t(Forward, (Reading, 3), (Finished, 3)).as_deref(), Some("Finished"));
-        assert_eq!(t(Forward, (Rolling, 0), (Reading, 0)).as_deref(), Some("Start now"));
-        assert_eq!(t(Retake, (Reading, 2), (Rolling, 2)).as_deref(), Some("Retake · take 3"));
-        assert_eq!(t(BackSentence, (Reading, 2), (Reading, 2)).as_deref(), Some("Sentence back"));
+        assert_eq!(t(Forward, (Reading, 3), (Finished, 3)).as_deref(), Some("Done"));
+        assert_eq!(t(Forward, (Rolling, 0), (Reading, 0)).as_deref(), Some("Skip"));
+        assert_eq!(t(Retake, (Reading, 2), (Rolling, 2)).as_deref(), Some("Take 3"));
+        assert_eq!(t(BackSentence, (Reading, 2), (Reading, 2)).as_deref(), Some("↶ Sentence"));
     }
 
     #[test]

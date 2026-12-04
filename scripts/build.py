@@ -29,10 +29,12 @@ def zip_folder(source,target):
         for path in source.rglob('*'):
             if path.is_file():archive.write(path,source.name+'/'+path.relative_to(source).as_posix())
 
-def download(url,archive):
+def download(url,archive,sha256=None):
     """Download to a .part file first, so an interrupted download is never mistaken for the archive."""
     partial=archive.with_suffix(archive.suffix+'.part')
     run(['curl.exe','-fLsS','--retry','2',url,'-o',partial])
+    if sha256 and hashlib.sha256(partial.read_bytes()).hexdigest()!=sha256:
+        partial.unlink();raise RuntimeError(archive.name+' failed its checksum; run again')
     partial.replace(archive)
 
 def model_folder():
@@ -40,7 +42,7 @@ def model_folder():
     for folder in [ROOT/'android/app/src/main/assets/model-en-us',ROOT.parent/'android/app/src/main/assets/model-en-us',TOOLS/'model/vosk-model-small-en-us-0.15']:
         if (folder/'am/final.mdl').exists():return folder
     archive=TOOLS/'vosk-model.zip'
-    download('https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip',archive)
+    download('https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip',archive,'30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498')
     with zipfile.ZipFile(archive) as z:z.extractall(TOOLS/'model')
     return TOOLS/'model/vosk-model-small-en-us-0.15'
 
@@ -56,18 +58,21 @@ def prepare_voice(target):
                 if member.rsplit('/',1)[-1] in names:
                     source.mkdir(parents=True,exist_ok=True)
                     (source/member.rsplit('/',1)[-1]).write_bytes(z.read(member))
+    VOSK_SHA256={'libvosk.dll':'9331c2f6a32cf77141af27c9750e79532718f51bbc2e3cea3c60f14ca4251e4e','libgcc_s_seh-1.dll':'201bf8a54ebb490f93ea4beb20740a483bf67036b90b5720f32d0c746a72d1e9','libstdc++-6.dll':'a1d96a848a567d7657e152cfe92e2fd62da412968cc11ec8bdb04bf20ebc5747','libwinpthread-1.dll':'92caeb8a4ea281c674003462a233f3b445b685b0a6f93eb11254feda2dda9cde'}
+    for n in names:
+        if hashlib.sha256((source/n).read_bytes()).hexdigest()!=VOSK_SHA256[n]:raise RuntimeError(n+' does not match the pinned Vosk 0.3.45 build; delete '+str(source)+' and rebuild')
     target.mkdir(parents=True,exist_ok=True)
     for n in names:shutil.copy2(source/n,target/n)
     shutil.copytree(model_folder(),target/'model-en-us',dirs_exist_ok=True)
 
-if not args.skip_tests:run(['cargo','test','-p','rusty-core','-p','rusty-companion'])
+if not args.skip_tests:run(['cargo','test','--locked','-p','rusty-core','-p','rusty-companion'])
 if not args.skip_ui:
     from bundle_ui import bundle
     bundle()
 web=ROOT/'web-dist'
 if not (web/'index.html').exists():raise RuntimeError('Build the Dioxus UI first; web-dist/index.html is missing.')
 if not args.android_only:
-    run(['cargo','build','-p','rusty-companion','--release'])
+    run(['cargo','build','--locked','-p','rusty-companion','--release'])
     windows=DIST/'RustyPrompter'
     if windows.exists():
         # Start empty, so files an earlier build left behind are not shipped.

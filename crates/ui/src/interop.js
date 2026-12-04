@@ -12,8 +12,12 @@ export function initialize() {
   document.addEventListener("change", async e => {
     if (e.target.id !== "import-file") return;
     const file = e.target.files?.[0]; if (!file) return;
-    if (file.size > 2000000) window.__rustyEvents.push({type:"error",message:"Import a file smaller than 2 MB."});
-    else window.__rustyEvents.push({type:"import",name:file.name,text:await file.text()});
+    if (file.size > 2000000) window.__rustyEvents.push({type:"error",message:"File too large (max 2 MB)."});
+    else {
+      // Read first: the queue is replaced on every drain, so look it up only after the await.
+      try { const text = await file.text(); window.__rustyEvents.push({type:"import",name:file.name,text}); }
+      catch { window.__rustyEvents.push({type:"error",message:"Could not read that file."}); }
+    }
     e.target.value = "";
   });
   const key = down => e => {
@@ -44,7 +48,7 @@ export function desktop_voice() {
     voice = new WebSocket(`ws://${location.host}/api/voice`);
     voice.onmessage = e => { try { window.__rustyEvents.push(JSON.parse(e.data)); } catch {} };
     voice.onclose = () => {
-      window.__rustyEvents.push({type:"voice",ready:false,message:"Voice engine offline · keep RustyPrompter open on this PC"});
+      window.__rustyEvents.push({type:"voice",ready:false,message:"Voice offline · RustyPrompter not running"});
       setTimeout(open, 3000);
     };
   };
@@ -156,7 +160,7 @@ export function camera(command, payload) {
 async function camOpen({front = true}) {
   if (cam?.rec) await camStop();
   camRelease();
-  if (!navigator.mediaDevices?.getUserMedia) { camEvent({state:"error", message:"This browser can't use a camera. Try Edge or Chrome."}); return; }
+  if (!navigator.mediaDevices?.getUserMedia) { camEvent({state:"error", message:"No camera support. Use Edge or Chrome."}); return; }
   const want = cam = {front, stream:null, video:null, rec:null};
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
@@ -176,7 +180,7 @@ async function camOpen({front = true}) {
     if (cam !== want) return; // a newer open or a close replaced this one
     cam = null;
     const denied = e?.name === "NotAllowedError" || e?.name === "SecurityError";
-    camEvent({state:"error", message: denied ? "Allow camera and microphone access in the browser to record." : e?.name === "NotFoundError" ? "No camera found on this PC." : "Could not open the camera. Close other apps using it and try again."});
+    camEvent({state:"error", message: denied ? "Allow camera and mic in the browser." : e?.name === "NotFoundError" ? "No camera found." : "Camera busy. Close other apps using it."});
   }
 }
 function camRelease(target = cam) {
@@ -194,7 +198,7 @@ function camRecord({name = "RustyPrompter"}) {
   if (!cam?.stream || cam.rec) { camEvent({state:"stopped"}); return; }
   const types = ["video/mp4;codecs=avc1.640028,mp4a.40.2", "video/mp4;codecs=avc1,mp4a.40.2", "video/mp4", "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"];
   const mimeType = types.find(t => window.MediaRecorder?.isTypeSupported?.(t));
-  if (!mimeType) { camEvent({state:"error", message:"This browser can't record video. Try Edge or Chrome."}); return; }
+  if (!mimeType) { camEvent({state:"error", message:"Can't record video. Use Edge or Chrome."}); return; }
   const ext = mimeType.startsWith("video/mp4") ? "mp4" : "webm";
   let recorder;
   try { recorder = new MediaRecorder(cam.stream, {mimeType, videoBitsPerSecond: 8000000, audioBitsPerSecond: 192000}); }
@@ -212,12 +216,12 @@ function camRecord({name = "RustyPrompter"}) {
         // Same name taken (two takes in one second): try Name_2, Name_3, ...
         for (let n = 2; r.status === 409 && part === 0 && n < 10; n++) { rec.name = `${name}_${n}`; r = await send(); }
         const body = await r.json().catch(() => ({}));
-        if (!r.ok) { const err = new Error(body.detail || "Could not save the recording."); err.server = true; throw err; }
+        if (!r.ok) { const err = new Error(body.detail || "Could not save recording."); err.server = true; throw err; }
         rec.folder = body.folder || rec.folder;
       } catch (err) {
         rec.failed = true;
         if (recorder.state !== "inactive") recorder.stop();
-        camEvent({state:"error", message: (err?.server ? err.message : "Lost the connection to RustyPrompter on this PC.") + (part > 0 ? " What was recorded before this is kept." : "")});
+        camEvent({state:"error", message: (err?.server ? err.message : "Lost connection to RustyPrompter.") + (part > 0 ? " Earlier footage kept." : "")});
       }
     });
   };
@@ -232,7 +236,7 @@ function camRecord({name = "RustyPrompter"}) {
   });
   recorder.onerror = () => { if (recorder.state !== "inactive") recorder.stop(); };
   try { recorder.start(1000); }
-  catch { cam.rec = null; camEvent({state:"error", message:"Could not start recording. Is the camera still connected?"}); return; }
+  catch { cam.rec = null; camEvent({state:"error", message:"Could not start recording. Check the camera."}); return; }
   camEvent({state:"recording"});
 }
 async function camStop() {

@@ -283,3 +283,33 @@ fn a_misheard_word_does_not_jump_to_a_repeated_phrase_and_back() {
     t.accept("thank god for the grace you have already received", true);
     assert_eq!(t.position, Some(people - 5), "lands on \"received\"");
 }
+
+/// The recognizer revising an early word of a long utterance (Vosk does:
+/// "camera like" became "camera light" 12 words later) is not a new
+/// utterance: words already read must not be used again further down.
+#[test]
+fn revised_early_word_in_a_long_utterance_does_not_leap() {
+    let text = thousand_word_script();
+    let said: Vec<String> = words(&text).iter().map(|w| w.text.clone()).collect();
+    for revised in [10, 18, 20] {
+        let mut t = Tracker::new(&text);
+        for n in 1..=50 {
+            t.accept(&said[..n].join(" "), false);
+        }
+        assert_eq!(t.position, Some(49));
+        let mut heard = said[..50].to_vec();
+        heard[revised] = "zebra".into();
+        // As a final: the position holds.
+        let mut closed = t.clone();
+        closed.accept(&heard.join(" "), true);
+        assert_eq!(closed.position, Some(49), "final revising word {revised}");
+        // As a partial, then reading on: followed word by word.
+        t.accept(&heard.join(" "), false);
+        for (n, word) in said.iter().enumerate().take(80).skip(50) {
+            heard.push(word.clone());
+            t.accept(&heard.join(" "), false);
+            let at = t.position.unwrap();
+            assert!(at.abs_diff(n) <= 2, "word {revised} revised: at {at} after word {n}");
+        }
+    }
+}

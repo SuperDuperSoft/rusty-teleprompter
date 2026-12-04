@@ -227,6 +227,21 @@ fn applies(rest: &str, end: usize) -> Option<usize> {
     }
     (!after.chars().next().is_some_and(char::is_alphanumeric)).then_some(end)
 }
+/// True when `before` ends in a month and a day ("June 6, ", "Mar. 3rd, ").
+fn after_date(before: &str) -> bool {
+    static DATE: OnceLock<Regex> = OnceLock::new();
+    let date = DATE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:january|february|march|april|may|june|july|august|september|october|",
+            r"november|december|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)\.?",
+            r"\s+[0-9]{1,2}(?:st|nd|rd|th)?,?\s+$"
+        ))
+        .unwrap()
+    });
+    // Long enough for "September 23rd, ".
+    let from = before.char_indices().rev().nth(23).map_or(0, |(i, _)| i);
+    date.is_match(&before[from..])
+}
 /// Emits one unit: all but the last word are zero-width at `start`.
 fn unit(out: &mut Vec<Word>, words: Vec<String>, start: usize, end: usize) {
     let n = words.len();
@@ -340,7 +355,9 @@ pub(crate) fn numeric(text: &str, s: usize, out: &mut Vec<Word>) -> Option<usize
         }
         _ => {
             let prev = out.last().map(|w| w.text.as_str()).unwrap_or("");
-            let context = YEAR_CONTEXT.contains(&prev);
+            // A year follows a context word ("in 1944") or a full date
+            // ("June 6, 1944").
+            let context = YEAR_CONTEXT.contains(&prev) || (m.len() == 4 && after_date(&text[..s]));
             let words = if m.len() > 1 && m.starts_with('0') {
                 digits(m)
             } else if let Some(y) = m

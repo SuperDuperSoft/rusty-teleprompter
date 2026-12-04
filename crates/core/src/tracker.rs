@@ -209,12 +209,33 @@ impl Tracker {
             return self.position;
         }
         let reached_end = std::mem::take(&mut self.end_pending);
-        // The recognizer started a new utterance if the settled words are gone.
+        // The settled words changed: the recognizer revised them, or started
+        // a new utterance.
         if !utterance.starts_with(&self.settled) {
-            self.settled.clear();
-            self.anchor = self.at();
-            self.used_row = 0;
-            self.far_seen = None;
+            let n = self.settled.len();
+            let same = |(a, b): &(&String, &String)| a == b;
+            let lcp = utterance.iter().zip(&self.settled).take_while(same).count();
+            let kept = utterance.iter().zip(&self.settled).filter(same).count();
+            // After a reset the whole utterance was set aside, unstable newest
+            // word included; a long utterance settles only words SETTLE back.
+            let set_aside = self.last_tokens.len() < n + SETTLE;
+            if set_aside && n > 3 && lcp + 3 >= n && utterance.len() + 1 >= n {
+                // Only the newest set-aside words changed: they are new evidence.
+                self.settled.truncate(lcp);
+                if self.used_row > 0 {
+                    self.used_row += n - lcp;
+                }
+            } else if utterance.len() >= n && kept * 2 > n {
+                // An older word was revised: the same stretch stays used up.
+                self.settled.clear();
+                self.settled.extend_from_slice(&utterance[..n]);
+            } else {
+                // A new utterance.
+                self.settled.clear();
+                self.anchor = self.at();
+                self.used_row = 0;
+                self.far_seen = None;
+            }
         }
         let pos = self.at();
         let work = &utterance[self.settled.len()..];

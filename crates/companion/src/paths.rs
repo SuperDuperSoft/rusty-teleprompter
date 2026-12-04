@@ -14,7 +14,7 @@ pub fn data_folder_for(
     var: impl Fn(&str) -> Option<OsString>,
 ) -> anyhow::Result<PathBuf> {
     let get = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let missing = |name: &str| anyhow::anyhow!("{name} is not set, so RustyPrompter can't find a folder for your scripts. Start it with --data <folder>.");
+    let missing = |name: &str| anyhow::anyhow!("{name} is not set. Start with --data <folder>.");
     match os {
         "windows" => Ok(get("LOCALAPPDATA").ok_or_else(|| missing("LOCALAPPDATA"))?.join("RustyPrompter")),
         "macos" => Ok(get("HOME")
@@ -47,7 +47,7 @@ pub fn videos_folder_for(
     let home = var(home_var)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("{home_var} is not set, so RustyPrompter can't find your Videos folder."))?;
+        .ok_or_else(|| anyhow::anyhow!("{home_var} is not set, so there is no Videos folder."))?;
     let videos = if os == "macos" { "Movies" } else { "Videos" };
     Ok(home.join(videos).join("RustyPrompter"))
 }
