@@ -17,7 +17,7 @@ extern "C" {
     fn uuid() -> String;
     fn request_import();
     fn download_file(name: &str, text: &str);
-    fn follow_word(index: usize, guide: f64, force: bool);
+    fn follow_flow(position: f64, speed: f64, guide: f64, force: bool);
     fn set_remote(prompting: bool, keys_json: &str);
     fn viewport_width() -> f64;
     fn reveal_active_chip();
@@ -33,6 +33,9 @@ thread_local! {
     /// changes; any change to the session first charges this time to the
     /// state that was current while it passed (see Ui::flush_clock).
     static UNTICKED_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The PC studio has edits not yet written to the `rusty:draft` recovery
+    /// copy. The pump writes it once typing pauses (see Ui::write_draft).
+    static DRAFT_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 /// The camera behind the prompter. The platform runs it and reports back
 /// with `{"type":"camera"}` events; this only tracks what it said.
@@ -110,11 +113,13 @@ impl Ui {
         // text would fit about four words on a line.
         let first_run = boot["settings"].as_object().is_none_or(|o| o.is_empty())
             && local_get("rusty:settings").is_empty();
-        let settings = if first_run && native && viewport_width() < 600.0 {
+        let mut settings = if first_run && native && viewport_width() < 600.0 {
             Settings { font_size: 30.0, ..settings }
         } else {
             settings
         };
+        // Stored or host-supplied values may be out of range (or edited by hand).
+        settings.clamp();
         let library = serde_json::from_value(boot["library"].clone())
             .unwrap_or_else(|_| Library {
                 generation: 0,
@@ -143,19 +148,19 @@ impl Ui {
             blocked: false,
             change: 0,
             last_edit: 0.0,
-            save_status: "Saved on this PC".into(),
+            save_status: "Saved".into(),
             message: String::new(),
             addresses: vec![],
             code: String::new(),
             connection: boot["connection"]
                 .as_str()
-                .unwrap_or("Not paired · scripts work offline")
+                .unwrap_or("Not paired")
                 .into(),
-            tablet_status: "Waiting for tablet".into(),
+            tablet_status: "No tablet".into(),
             voice_ready: boot["voiceReady"].as_bool().unwrap_or(false),
             voice_status: boot["voiceStatus"]
                 .as_str()
-                .unwrap_or("Preparing offline voice model…")
+                .unwrap_or("Voice loading…")
                 .into(),
             help: false,
             pairing: false,
@@ -275,7 +280,7 @@ impl Ui {
                     // It never opened (permission, no camera, busy): turn it off.
                     cam.on = false;
                 }
-                self.message = event["message"].as_str().unwrap_or("Camera problem").into();
+                self.message = event["message"].as_str().unwrap_or("Camera error").into();
             }
             _ => {}
         }
@@ -292,6 +297,8 @@ impl Ui {
     }
     fn changed(&mut self) {
         self.dirty = true;
+        // A rejected save is retried once the script is edited again.
+        self.blocked = false;
         self.change += 1;
         self.last_edit = now();
         self.save_status = "Saving…".into();
@@ -302,16 +309,57 @@ impl Ui {
             if !self.unsynced.contains(&self.selected) {
                 self.unsynced.push(self.selected.clone());
             }
-        } else if let Some(s) = self.script() {
-            local_set("rusty:draft", &serde_json::to_string(s).unwrap());
+        } else {
+            // Serialising the whole script on every keystroke is slow for
+            // long scripts; the pump writes the draft when typing pauses.
+            DRAFT_PENDING.with(|c| c.set(true));
         }
+    }
+    /// Writes the recovery draft of the selected script, if one is waiting.
+    fn write_draft(&self) {
+        if DRAFT_PENDING.with(|c| c.replace(false)) {
+            if let Some(s) = self.script() {
+                local_set("rusty:draft", &serde_json::to_string(s).unwrap());
+            }
+        }
+    }
+    /// An emptied title is not saved or uploaded for a few seconds, so the
+    /// field is not refilled with the fallback while a new title is typed.
+    fn title_pending(&self, id: &str, time: f64) -> bool {
+        self.selected == id
+            && time - self.last_edit < 5000.0
+            && self.script().is_some_and(|s| s.title.trim().is_empty())
+    }
+    /// The PC studio's save was refused because the script changed elsewhere
+    /// (tablet edit or delete): keep this PC's version as a new script. The
+    /// original comes back from the companion on the next library refresh.
+    fn fork_studio_conflict(&mut self, id: &str) {
+        let Some(at) = self.library.scripts.iter().position(|s| s.id == id) else {
+            return;
+        };
+        let mut copy = self.library.scripts.remove(at);
+        copy.id = uuid();
+        copy.revision = 0;
+        copy.title = format!("{} (PC copy)", copy.title.chars().take(190).collect::<String>());
+        for slide in &mut copy.slides {
+            slide.id = uuid();
+        }
+        if self.selected == id {
+            self.selected = copy.id.clone();
+        }
+        self.library.scripts.push(copy);
+        self.message = "Changed elsewhere. Saved as copy.".into();
+        // Saves the copy (and its draft); the refresh after that restores
+        // the other version of the original.
+        self.changed();
     }
     fn can_switch(&mut self) -> bool {
         if self.dirty {
+            // The PC can stay unsaved (refused or companion down); Backup is the way out.
             self.message = if self.native {
-                "Still saving your last change. Try again in a moment."
+                "Saving. Retry shortly."
             } else {
-                "Your changes are still saving. Give them a moment, or export a backup."
+                "Not saved yet. Wait, or Backup."
             }
             .into();
             false
@@ -405,7 +453,7 @@ impl Ui {
         let i = self.selected_slide;
         let target = i as isize + delta;
         let n = self.script().map(|s| s.slides.len()).unwrap_or(0);
-        if target >= 0 && (target as usize) < n {
+        if i < n && target >= 0 && (target as usize) < n {
             self.edit(|s| s.slides.swap(i, target as usize));
             self.selected_slide = target as usize;
         }
@@ -452,6 +500,10 @@ impl Ui {
             self.pending = newest.filter(|v| v.revision != s.script.revision).cloned();
         }
         self.library = library;
+        // The selected script may have lost slides on the other device.
+        self.selected_slide = self
+            .selected_slide
+            .min(self.script().map_or(0, |s| s.slides.len().saturating_sub(1)));
         if kept {
             self.store_library();
         }
@@ -493,8 +545,7 @@ impl Ui {
             self.selected = copy.id.clone();
         }
         self.library.scripts.push(copy);
-        self.message =
-            "This script also changed on the PC. Your tablet edits were saved as a copy.".into();
+        self.message = "Changed on PC. Tablet edits saved as copy.".into();
         self.save_unsynced();
         self.store_library();
         native_call("refresh", "");
@@ -504,7 +555,7 @@ impl Ui {
         self.confirm = None;
         let Some(script) = self.script().cloned() else { return };
         if self.push_busy.as_ref().is_some_and(|p| p.0 == script.id) {
-            self.message = "This script is syncing. Try again in a moment.".into();
+            self.message = "Syncing. Retry shortly.".into();
         } else if !self.paired() || script.revision == 0 {
             self.remove_local(&script.id);
         } else if self.connection.starts_with("Connected") {
@@ -513,7 +564,7 @@ impl Ui {
                 &json!({ "id" : script.id, "revision" : script.revision }).to_string(),
             );
         } else {
-            self.message = "Connect to the PC to delete a script that syncs with it.".into();
+            self.message = "Connect to PC to delete.".into();
         }
     }
     fn remove_local(&mut self, id: &str) {
@@ -603,6 +654,15 @@ impl Ui {
             self.remote_toast = Some((text, now() + 1500.0));
         }
     }
+    /// Leaves the prompter for the script list (or the studio, from a preview).
+    fn close_prompter(&mut self) {
+        self.action("pause");
+        self.session = None;
+        if self.preview {
+            self.tablet = false;
+            self.preview = false;
+        }
+    }
     /// The prompter is shown and no sheet or modal is open.
     fn prompting(&self) -> bool {
         self.tablet && self.session.is_some() && !self.help && !self.pairing
@@ -615,7 +675,8 @@ impl Ui {
         native_call("settings", &text);
         if let Some(session) = &mut self.session {
             configure_session(session, &self.settings);
-            follow_word(session.cursor().unwrap_or(0), self.settings.guide, true);
+            let (position, _) = session.flow_after(0).unwrap_or((0.0, 0.0));
+            follow_flow(position, 0.0, self.settings.guide, true);
         }
     }
     fn export(&self, plain: bool) {
@@ -662,10 +723,26 @@ impl Ui {
             }
             match serde_json::from_str::<Script>(text) {
                 Ok(mut s) => {
+                    // The same limits the companion enforces when saving.
+                    if s.slides.len() > 500
+                        || s.slides.iter().any(|sl| sl.text.chars().count() > 100_000)
+                        || s.slides.iter().map(|sl| sl.text.len()).sum::<usize>() > 1_000_000
+                    {
+                        self.message = "Backup too large. Max 500 slides, 100,000 chars each.".into();
+                        return;
+                    }
                     s.id = uuid();
                     s.revision = 0;
+                    s.title = if s.title.trim().is_empty() {
+                        "Untitled script".into()
+                    } else {
+                        s.title.chars().take(200).collect()
+                    };
                     for slide in &mut s.slides {
                         slide.id = uuid();
+                        if slide.title.chars().count() > 200 {
+                            slide.title = slide.title.chars().take(200).collect();
+                        }
                     }
                     self.selected = s.id.clone();
                     self.selected_slide = 0;
@@ -673,8 +750,7 @@ impl Ui {
                     self.changed();
                 }
                 Err(_) => {
-                    self.message = "That file is not a RustyPrompter script backup."
-                        .into();
+                    self.message = "Not a RustyPrompter backup.".into();
                 }
             }
         } else {
@@ -692,7 +768,7 @@ impl Ui {
                 text: text.into(),
             };
             if text.chars().count() > 100_000 {
-                self.message = "Use at most 100,000 characters per slide.".into();
+                self.message = "Max 100,000 characters per slide.".into();
                 return;
             }
             self.edit(|s| {
@@ -713,14 +789,6 @@ fn configure_session(session: &mut Session, settings: &Settings) {
     session.configure(settings);
     if idle {
         session.remaining_ms = session.countdown_ms;
-    }
-}
-/// Describes what reaching the end of a slide does, e.g. "starts a 5-second countdown".
-fn end_of_slide_text(settings: &Settings) -> String {
-    if settings.hold_at_end {
-        "holds until you tap Next".into()
-    } else {
-        format!("starts a {:.0}-second countdown", settings.countdown_secs)
     }
 }
 /// "1 slide", "2 slides".
@@ -771,18 +839,16 @@ async fn fetch_json(
     let response = request
         .send()
         .await
-        .map_err(|_| {
-            "The PC companion is unavailable. Keep its window open.".to_string()
-        })?;
+        .map_err(|_| "Companion offline. Keep it open.".to_string())?;
     let ok = response.ok();
     let value: Value = response
         .json()
         .await
-        .map_err(|_| "The companion returned an unreadable response.".to_string())?;
+        .map_err(|_| "Bad companion response.".to_string())?;
     if ok {
         Ok(value)
     } else {
-        Err(value["detail"].as_str().unwrap_or("Could not save this script.").into())
+        Err(value["detail"].as_str().unwrap_or("Request failed.").into())
     }
 }
 /// Applies one event drained from `window.__rustyEvents`.
@@ -815,10 +881,7 @@ fn handle_event(ui: &mut Ui, event: &Value) {
         }
         "pair_error" => {
             ui.pair_busy = false;
-            ui.message = event["message"]
-                .as_str()
-                .unwrap_or("Could not connect.")
-                .into();
+            ui.message = event["message"].as_str().unwrap_or("Connect failed.").into();
         }
         "permission_granted" => {
             if let Some(s) = &mut ui.session {
@@ -827,14 +890,16 @@ fn handle_event(ui: &mut Ui, event: &Value) {
         }
         "audio_error" => {
             ui.action("pause");
-            ui.message = event["message"]
-                .as_str()
-                .unwrap_or("Microphone unavailable")
-                .into();
+            ui.message = event["message"].as_str().unwrap_or("Mic unavailable").into();
         }
         "push_ok" => {
             let id = event["id"].as_str().unwrap_or("");
-            let sent = ui.push_busy.take().filter(|p| p.0 == id).map(|p| p.1);
+            // An answer for some other upload leaves the one in flight alone.
+            let sent = if ui.push_busy.as_ref().is_some_and(|p| p.0 == id) {
+                ui.push_busy.take().map(|p| p.1)
+            } else {
+                None
+            };
             if let Some(s) = ui.library.scripts.iter_mut().find(|s| s.id == id) {
                 s.revision = event["revision"].as_u64().unwrap_or(s.revision);
             }
@@ -852,14 +917,33 @@ fn handle_event(ui: &mut Ui, event: &Value) {
             if event["status"].as_u64() == Some(409) {
                 ui.fork_conflict(&id);
             } else {
-                ui.message = event["message"].as_str().unwrap_or("Could not sync with the PC.").into();
+                ui.message = event["message"].as_str().unwrap_or("Sync failed.").into();
+                // Retried last, so a script the PC keeps refusing does not
+                // hold up the others waiting behind it.
+                if let Some(at) = ui.unsynced.iter().position(|x| x == &id) {
+                    let failed = ui.unsynced.remove(at);
+                    ui.unsynced.push(failed);
+                    ui.save_unsynced();
+                }
             }
         }
         "delete_ok" => {
             let id = event["id"].as_str().unwrap_or("").to_string();
             ui.remove_local(&id);
         }
-        "pause" => ui.action("pause"),
+        "pause" => {
+            // The page was hidden and may be closed next: save the draft now.
+            ui.write_draft();
+            ui.action("pause");
+        }
+        // Android Back in the prompter: pause a running take, else leave.
+        "back" => {
+            if ui.session.as_ref().is_some_and(|s| s.phase.running()) {
+                ui.action("pause");
+            } else if ui.session.is_some() {
+                ui.close_prompter();
+            }
+        }
         "camera" => ui.camera_event(event),
         "error" | "grammar_error" =>ui.message = event["message"].as_str().unwrap_or("").into(),
         "import" => {
@@ -889,7 +973,8 @@ async fn pump(mut state: Signal<Ui>) {
     let mut last_persist = -2000.0;
     let mut audio = false;
     let mut current_take: Option<(String, u64, u64)> = None;
-    let mut shown_word = None;
+    // The reading position last sent to the scroller (None: jump, not glide).
+    let mut shown_word: Option<(f64, f64)> = None;
     let mut was_following = true;
     // (script id, sync_mark) last seen; a change within one script means a
     // pre-roll just ended.
@@ -901,11 +986,16 @@ async fn pump(mut state: Signal<Ui>) {
     // (script, revision) wanted when it was last worked out.
     let mut grammar_key: Option<Option<(String, u64)>> = None;
     let mut grammar_seen: Option<Option<(String, u64)>> = None;
+    let mut voice_was_ready = false;
+    // Position last written to storage and sent to the tablet shell.
+    let mut last_position = String::new();
     loop {
         gloo_timers::future::TimeoutFuture::new(50).await;
         let time = now();
         let elapsed = (time - previous).max(0.0) as u64;
-        previous = time;
+        // Whole milliseconds are charged; the fraction carries to the next
+        // pass, or the take timer would run about 1% slow.
+        previous = if elapsed > 250 { time } else { previous + elapsed as f64 };
         // A long gap (backgrounded tab, stalled timer) counts as one short step.
         let clock_ms = UNTICKED_MS.with(|c| {
             c.set(c.get() + elapsed.min(250));
@@ -974,6 +1064,15 @@ async fn pump(mut state: Signal<Ui>) {
             );
             remote_key = Some(wanted);
         }
+        // The voice engine starts each connection with the full vocabulary
+        // and drops commands sent while it is down, so when it comes (back)
+        // up the grammar is worked out and sent again.
+        let voice_is_ready = state.peek().voice_ready;
+        if voice_is_ready && !voice_was_ready {
+            grammar_key = None;
+            grammar_seen = None;
+        }
+        voice_was_ready = voice_is_ready;
         // Script vocabulary, sent before the mic logic so a fresh start uses it.
         let candidate = {
             let ui = state.peek();
@@ -995,8 +1094,7 @@ async fn pump(mut state: Signal<Ui>) {
                 grammar_key = Some(key);
             }
             if too_large {
-                state.write().message =
-                    "Script vocabulary is too large; using the full vocabulary.".into();
+                state.write().message = "Script too large. Using full vocabulary.".into();
             }
             grammar_seen = Some(candidate);
         }
@@ -1054,20 +1152,25 @@ async fn pump(mut state: Signal<Ui>) {
         was_following = follow;
         set_following(follow);
         if let Some(session) = &state.peek().session {
-            // The cursor is the word being said now; it runs ahead of the
-            // microphone, so the text scrolls with the voice, not behind it.
-            let position = session.cursor().unwrap_or(0);
-            if follow && shown_word != Some(position) {
-                follow_word(position, state.peek().settings.guide, shown_word.is_none());
-                shown_word = Some(position);
+            // The flow is where the reader is now, gliding at their pace
+            // ahead of the late microphone. The scroller keeps it on the
+            // reading line and animates between these updates.
+            let pending = UNTICKED_MS.with(|c| c.get());
+            let flow = session.flow_after(pending).unwrap_or((0.0, 0.0));
+            if follow && shown_word != Some(flow) {
+                follow_flow(flow.0, flow.1, state.peek().settings.guide, shown_word.is_none());
+                shown_word = Some(flow);
             }
         }
         if time - last_persist > 1000.0 {
             last_persist = time;
             if let Some(session) = &state.peek().session {
                 let saved = serde_json::to_string(&session.position()).unwrap();
-                local_set("rusty:position", &saved);
-                native_call("position", &saved);
+                if saved != last_position {
+                    local_set("rusty:position", &saved);
+                    native_call("position", &saved);
+                    last_position = saved;
+                }
                 native_call(
                     "status",
                     &json!(
@@ -1103,11 +1206,16 @@ async fn pump(mut state: Signal<Ui>) {
                 (ui.connection.starts_with("Connected") && idle && !ui.dirty && time >= ui.next_push)
                     .then(|| ui.unsynced.first().cloned())
                     .flatten()
+                    .filter(|id| !ui.title_pending(id, time))
             };
             if let Some(id) = push {
                 let mut ui = state.write();
                 match ui.library.scripts.iter().find(|s| s.id == id).cloned() {
-                    Some(script) => {
+                    Some(mut script) => {
+                        // The PC refuses an empty title.
+                        if script.title.trim().is_empty() {
+                            script.title = "Untitled script".into();
+                        }
                         ui.push_busy = Some((id, ui.change, time + 15000.0));
                         ui.next_push = time + 500.0;
                         native_call("push", &serde_json::to_string(&script).unwrap());
@@ -1119,11 +1227,24 @@ async fn pump(mut state: Signal<Ui>) {
                 }
             }
         }
+        if !state.peek().native && time - state.peek().last_edit >= 300.0 {
+            state.peek().write_draft();
+        }
         if !state.peek().native && !state.peek().tablet {
             let save = {
                 let ui = state.peek();
-                if ui.dirty && !ui.blocked && time - ui.last_edit >= 500.0 {
-                    ui.script().cloned().map(|s| (s, ui.change))
+                if ui.dirty
+                    && !ui.blocked
+                    && time - ui.last_edit >= 500.0
+                    && !ui.title_pending(&ui.selected, time)
+                {
+                    ui.script().cloned().map(|mut s| {
+                        // The companion refuses an empty title.
+                        if s.title.trim().is_empty() {
+                            s.title = "Untitled script".into();
+                        }
+                        (s, ui.change)
+                    })
                 } else {
                     None
                 }
@@ -1150,17 +1271,27 @@ async fn pump(mut state: Signal<Ui>) {
                         }
                         if ui.change == change {
                             ui.dirty = false;
-                            ui.save_status = "All changes saved".into();
+                            ui.save_status = "Saved".into();
                             ui.message.clear();
+                            DRAFT_PENDING.with(|c| c.set(false));
                             local_set("rusty:draft", "");
                             set_dirty(false);
+                        } else {
+                            // Edited while saving: the draft must carry the
+                            // revision this save produced, or restoring it
+                            // would look like a conflict with our own save.
+                            DRAFT_PENDING.with(|c| c.set(true));
+                            ui.write_draft();
                         }
+                    }
+                    Err(error) if error.contains("newer version") => {
+                        state.write().fork_studio_conflict(&script.id);
                     }
                     Err(error) => {
                         let mut ui = state.write();
-                        ui.blocked = error.contains("newer version")
-                            || error.contains("unique slide");
-                        ui.save_status = "Unsaved changes".into();
+                        // Retried when the script is next edited (see changed()).
+                        ui.blocked = error.contains("unique slide");
+                        ui.save_status = "Unsaved".into();
                         ui.message = error;
                         ui.last_edit = time + 1000.0;
                     }
@@ -1168,10 +1299,13 @@ async fn pump(mut state: Signal<Ui>) {
             }
             if time - last_poll >= 2000.0 {
                 last_poll = time;
-                match fetch_json("/api/state", "GET", None).await {
+                // Naming the generation we hold lets the companion leave the
+                // scripts out of the reply when nothing changed.
+                let known = state.peek().library.generation;
+                let url = format!("/api/state?generation={known}");
+                match fetch_json(&url, "GET", None).await {
                     Ok(value) => {
-                        let mut ui = state.write();
-                        ui.addresses = value["addresses"]
+                        let addresses: Vec<String> = value["addresses"]
                             .as_array()
                             .map(|v| {
                                 v.iter()
@@ -1179,24 +1313,45 @@ async fn pump(mut state: Signal<Ui>) {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        ui.code = value["pairingCode"].as_str().unwrap_or("").into();
-                        ui.tablet_status = if let Some(t) = value["tablets"]
+                        let code = value["pairingCode"].as_str().unwrap_or("").to_string();
+                        let tablet_status = if let Some(t) = value["tablets"]
                             .as_array()
                             .and_then(|v| v.first())
                         {
                             format!(
-                                "Tablet connected · {}{}",
+                                "Tablet · {}{}",
                                 t["phase"].as_str().unwrap_or("Ready"),
                                 if t["pending"].as_bool().unwrap_or(false) {
-                                    " · Update waiting"
+                                    " · Update pending"
                                 } else {
                                     ""
                                 },
                             )
                         } else {
-                            "Waiting for tablet".into()
+                            "No tablet".to_string()
                         };
-                        if !ui.dirty && !ui.blocked {
+                        // Most polls change nothing; writing the state then
+                        // would re-render the whole studio every two seconds.
+                        let (same, fresh) = {
+                            let ui = state.peek();
+                            (
+                                ui.addresses == addresses
+                                    && ui.code == code
+                                    && ui.tablet_status == tablet_status,
+                                !ui.dirty
+                                    && !ui.blocked
+                                    && value.get("scripts").is_some()
+                                    && value["generation"].as_u64() != Some(ui.library.generation),
+                            )
+                        };
+                        if same && !fresh {
+                            continue;
+                        }
+                        let mut ui = state.write();
+                        ui.addresses = addresses;
+                        ui.code = code;
+                        ui.tablet_status = tablet_status;
+                        if fresh {
                             if let Ok(lib) = serde_json::from_value::<Library>(value) {
                                 ui.receive_library(lib);
                                 if ui.script().is_none() {
@@ -1213,7 +1368,7 @@ async fn pump(mut state: Signal<Ui>) {
                     }
                     Err(e) => {
                         let mut ui = state.write();
-                        ui.tablet_status = "PC companion unavailable".into();
+                        ui.tablet_status = "Offline".into();
                         ui.message = e;
                     }
                 }
@@ -1236,13 +1391,6 @@ fn Brand() -> Element {
 #[component]
 fn Studio(mut state: Signal<Ui>) -> Element {
     let ui = state.read().clone();
-    let (next_badge, next_copy) = if ui.settings.hold_at_end {
-        ("‖".to_string(), "Reach the end. The prompter holds until you tap Next.".to_string())
-    } else {
-        let secs = format!("{:.0}", ui.settings.countdown_secs);
-        let copy = format!("Reach the end. A {secs}-second countdown handles the rest.");
-        (secs, copy)
-    };
     let selected = ui.script().cloned();
     let script = selected
         .clone()
@@ -1264,14 +1412,12 @@ fn Studio(mut state: Signal<Ui>) -> Element {
     let count = words(&slide.text).len();
     let duration = format_duration(slide_estimate_ms(&slide, ui.settings.speaking_wpm));
     let script_total = format_duration(script_estimate_ms(&script, &ui.settings));
-    let end_text = end_of_slide_text(&ui.settings);
     // Home and office Wi-Fi addresses sort first; two are plenty.
     let addresses = ui.addresses.iter().take(2).map(|a| ip_only(a)).collect::<Vec<_>>().join(" or ");
     rsx! {
         div { class: "studio-shell",
             aside { class: "sidebar",
                 Brand {}
-                div { class: "side-caption", "YOUR SCRIPT STUDIO" }
                 button {
                     class: "new-script",
                     onclick: move |_| state.write().new_script(false),
@@ -1286,8 +1432,7 @@ fn Studio(mut state: Signal<Ui>) -> Element {
                     {
                         ui.library
                             .scripts
-                            .clone()
-                            .into_iter()
+                            .iter()
                             .map(|item| {
                                 let id = item.id.clone();
                                 let selected = item.id == ui.selected;
@@ -1308,32 +1453,29 @@ fn Studio(mut state: Signal<Ui>) -> Element {
                     }
                 }
                 div { class: "sidebar-bottom",
-                    div { class: "local-label",
-                        span { class: "local-dot" }
-                        "ALL YOURS. ALWAYS."
-                    }
-                    p { "Local scripts. Offline voice following. Zero subscriptions." }
-                    div { class: "voice-status",
-                        span { class: if ui.voice_ready { "local-dot" } else { "local-dot wait" } }
-                        "{ui.voice_status}"
+                    if !ui.voice_ready {
+                        div { class: "voice-status",
+                            span { class: "local-dot wait" }
+                            "{ui.voice_status}"
+                        }
                     }
                     button {
                         class: "sidebar-help",
                         onclick: move |_| state.write().help = true,
-                        "Setup & help ↗"
+                        "Help"
                     }
                 }
             }
             main { class: "studio-main",
                 header { class: "studio-top",
                     div { class: "breadcrumb",
-                        "Script studio"
+                        "Scripts"
                         span { "/" }
                         strong {
                             if selected.is_some() {
                                 "{script.title}"
                             } else {
-                                "Welcome"
+                                "No script"
                             }
                         }
                     }
@@ -1346,7 +1488,7 @@ fn Studio(mut state: Signal<Ui>) -> Element {
                     div { class: "message", role: "alert",
                         span { "{ui.message}" }
                         button {
-                            aria_label: "Dismiss message",
+                            aria_label: "Dismiss",
                             onclick: move |_| state.write().message.clear(),
                             "×"
                         }
@@ -1355,54 +1497,36 @@ fn Studio(mut state: Signal<Ui>) -> Element {
                 section { class: "connection-card",
                     div { class: "connection-icon", "↗" }
                     div { class: "connection-copy",
-                        span { class: "eyebrow", "FROM YOUR DESK TO YOUR TABLET" }
                         strong { "{ui.tablet_status}" }
-                        small { "Both devices on the same Wi-Fi. Changes sync both ways, automatically." }
                     }
                     div { class: "connection-details",
                         span { class: "address", "{addresses}" }
                         div {
-                            span { "PAIRING CODE" }
+                            span { "CODE" }
                             b { "{ui.code}" }
                         }
                     }
                 }
                 if selected.is_none() {
                     section { class: "welcome",
-                        span { class: "welcome-tag", "WELCOME TO RUSTYPROMPTER" }
-                        h1 {
-                            "A good take starts"
-                            br {}
-                            "with your words."
-                        }
-                        p {
-                            "Write your script one slide at a time. Read it here or on your tablet:"
-                            br {}
-                            "the text follows your voice and gives you a breath between slides."
-                        }
+                        h1 { "No scripts" }
                         div { class: "welcome-actions",
                             button {
                                 class: "primary",
-                                onclick: move | _ | state.write()
-                                        .new_script(false),
-                                "Create a script  +"
+                                onclick: move |_| state.write().new_script(false),
+                                "New script"
                             }
                             button {
                                 class: "secondary",
                                 onclick: move |_| state.write().new_script(true),
-                                "Try the example"
+                                "Example"
                             }
-                        }
-                        div { class: "welcome-steps",
-                            span { "01  Write on your PC" }
-                            span { "02  Read here or on your tablet" }
-                            span { "03  Find your flow" }
                         }
                     }
                 } else {
                     div { class: "document-header",
                         div {
-                            span { class: "eyebrow", "YOUR SCRIPT · ~{script_total} TO READ" }
+                            span { class: "eyebrow", "~{script_total}" }
                             input {
                                 class: "script-title",
                                 aria_label: "Script title",
@@ -1412,13 +1536,14 @@ fn Studio(mut state: Signal<Ui>) -> Element {
                                     let value = e.value();
                                     state
                                         .write()
-                                        .edit(|s| {
-                                            s.title = if value.trim().is_empty() {
-                                                "Untitled script".into()
-                                            } else {
-                                                value
-                                            };
-                                        });
+                                        .edit(|s| s.title = value);
+                                },
+                                // An emptied title gets its fallback on leaving
+                                // the field, not while a new one is typed.
+                                onblur: move |_| {
+                                    if state.peek().script().is_some_and(|s| s.title.trim().is_empty()) {
+                                        state.write().edit(|s| s.title = "Untitled script".into());
+                                    }
                                 },
                             }
                         }
@@ -1464,7 +1589,7 @@ fn Studio(mut state: Signal<Ui>) -> Element {
                                         u.preview = true;
                                     }
                                 },
-                                "Read on this PC ↗"
+                                "Read"
                             }
                         }
                     }
@@ -1503,20 +1628,14 @@ fn Studio(mut state: Signal<Ui>) -> Element {
                                         _ | state.write().add_slide(),
                                 "+ Add slide"
                             }
-                            div { class: "rail-tip",
-                                span { "{next_badge}" }
-                                p {
-                                    "A little breathing room."
-                                    small { "The end of a slide {end_text}." }
-                                }
-                            }                        }
+                        }
                         article { class: "script-editor",
                             div { class: "editor-bar",
                                 span { class: "eyebrow",
                                     if sl.is_some() {
                                         "SLIDE {index+1:02}"
                                     } else {
-                                        "ADD A SLIDE TO BEGIN"
+                                        "NO SLIDES"
                                     }
                                 }
                                 div {
@@ -1558,7 +1677,7 @@ fn Studio(mut state: Signal<Ui>) -> Element {
                                 disabled: sl
                                         .is_none(),
                                 value: "{slide.title}",
-                                placeholder: "Give this slide a title",
+                                placeholder: "Slide title",
                                 oninput: move |e| {
                                     let value = e.value();
                                     state
@@ -1576,7 +1695,7 @@ fn Studio(mut state: Signal<Ui>) -> Element {
                                 disabled: sl.is_none(),
                                 maxlength: 100000,
                                 value: "{slide.text}",
-                                placeholder: "Type what you want to say…\n\nA pause, an extra word, a little personality. Read it your way.",
+                                placeholder: "Script text…",
                                 oninput: move |e| {
                                     let value = e.value();
                                     state
@@ -1594,33 +1713,17 @@ fn Studio(mut state: Signal<Ui>) -> Element {
                                     " words"
                                 }
                                 span { "~{duration}" }
-                                span { class: "cue-hint", "[Directions in brackets aren’t read aloud]" }
+                                span { class: "cue-hint", "[cues] not read" }
                             }
                         }
                         aside { class: "tablet-preview",
                             div { class: "rail-heading",
-                                span { class: "eyebrow", "THE TABLET VIEW" }
+                                span { class: "eyebrow", "PREVIEW" }
                                 span { "Aa" }
                             }
                             div { class: "mini-screen",
                                 div { class: "mini-guide" }
-                                div { class: "mini-text",
-                                    if slide.text.is_empty() {
-                                        "Your next great take starts right here."
-                                    } else {
-                                        "{slide.text}"
-                                    }
-                                }
-                            }
-                            div { class: "next-card",
-                                span { "{next_badge}" }
-                                div {
-                                    strong { "Read. Breathe. Next slide." }
-                                    p { "{next_copy}" }
-                                }
-                            }
-                            p { class: "preview-note",
-                                "Edits made during a take wait until you pause. Your place stays yours."
+                                div { class: "mini-text", "{slide.text}" }
                             }
                         }
                     }
@@ -1668,10 +1771,12 @@ fn TabletApp(mut state: Signal<Ui>) -> Element {
                         strong { "{ui.connection}" }
                     }
                 }
-                div { class: "status-row",
-                    span { class: if ui.voice_ready { "dot ok" } else { "dot wait" } }
-                    div {
-                        strong { "{ui.voice_status}" }
+                if !ui.voice_ready {
+                    div { class: "status-row",
+                        span { class: "dot wait" }
+                        div {
+                            strong { "{ui.voice_status}" }
+                        }
                     }
                 }
                 button {
@@ -1682,9 +1787,9 @@ fn TabletApp(mut state: Signal<Ui>) -> Element {
                         u.pairing = true;
                     },
                     if paired {
-                        "Connect to a different PC"
+                        "Change PC"
                     } else {
-                        "Connect to PC"
+                        "Connect"
                     }
                 }
             }
@@ -1719,8 +1824,7 @@ fn TabletApp(mut state: Signal<Ui>) -> Element {
                 {
                     ui.library
                         .scripts
-                        .clone()
-                        .into_iter()
+                        .iter()
                         .map(|script| {
                             let id = script.id.clone();
                             let words_total: usize = script
@@ -1729,9 +1833,9 @@ fn TabletApp(mut state: Signal<Ui>) -> Element {
                                 .map(|s| words(&s.text).len())
                                 .sum();
                             let slides = script.slides.len();
-                            let minutes = script_estimate_ms(&script, &ui.settings).div_ceil(60000).max(1);
+                            let minutes = script_estimate_ms(script, &ui.settings).div_ceil(60000).max(1);
                             let edit_id = script.id.clone();
-                            let unsynced = if ui.paired() && ui.unsynced.contains(&script.id) { " · not synced yet" } else { "" };
+                            let unsynced = if ui.paired() && ui.unsynced.contains(&script.id) { " · unsynced" } else { "" };
                             rsx! {
                                 div { class: "script-row-wrap", key: "{script.id}",
                                     button {
@@ -1739,7 +1843,7 @@ fn TabletApp(mut state: Signal<Ui>) -> Element {
                                         onclick: move |_| state.write().open(id.clone()),
                                         div {
                                             strong { "{script.title}" }
-                                            small { "{count_of(slides, \"slide\")} · {count_of(words_total, \"word\")} · about {minutes} min{unsynced}" }
+                                            small { "{count_of(slides, \"slide\")} · {count_of(words_total, \"word\")} · {minutes} min{unsynced}" }
                                         }
                                         span { class: "chevron", "›" }
                                     }
@@ -1761,8 +1865,7 @@ fn TabletApp(mut state: Signal<Ui>) -> Element {
                 }
                 if count == 0 {
                     div { class: "empty-state",
-                        strong { "No scripts yet" }
-                        p { "Tap + New to write one here, or write in the PC studio and connect this tablet." }
+                        strong { "No scripts" }
                     }
                 }
             }
@@ -1773,6 +1876,8 @@ fn TabletApp(mut state: Signal<Ui>) -> Element {
 /// and upload to the PC when connected (see the tablet branch of `pump`).
 #[component]
 fn TabletEditor(mut state: Signal<Ui>) -> Element {
+    // (script, slide index, slide count) the chip strip was last scrolled for.
+    let revealed = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<(String, usize, usize)>)));
     let ui = state.read().clone();
     let Some(script) = ui.script().cloned() else {
         return rsx! {};
@@ -1789,17 +1894,22 @@ fn TabletEditor(mut state: Signal<Ui>) -> Element {
     let sync = if ui.dirty {
         "Saving…"
     } else if !ui.paired() {
-        "Saved on this tablet"
+        "Saved"
     } else if !waiting {
-        "Synced with PC"
+        "Synced"
     } else if ui.connection.starts_with("Connected") {
-        "Syncing to PC…"
+        "Syncing…"
     } else {
-        "Saved on this tablet · syncs when the PC is online"
+        "Saved · sync pending"
     };
     let read_id = script.id.clone();
     // A slide just added, duplicated or moved may sit outside the strip.
-    reveal_active_chip();
+    // Only then: this runs on every render, so also on every keystroke.
+    let chip = Some((script.id.clone(), index, script.slides.len()));
+    if *revealed.borrow() != chip {
+        *revealed.borrow_mut() = chip;
+        reveal_active_chip();
+    }
     rsx! {
         main { class: "phone-home phone-edit",
             header { class: "phone-bar",
@@ -1810,7 +1920,7 @@ fn TabletEditor(mut state: Signal<Ui>) -> Element {
                     "‹"
                 }
                 div { class: "edit-heading",
-                    strong { "Edit script" }
+                    strong { "Edit" }
                     small {
                         span { class: if ui.dirty || waiting { "dot wait" } else { "dot ok" } }
                         "{sync}"
@@ -1847,13 +1957,14 @@ fn TabletEditor(mut state: Signal<Ui>) -> Element {
                         let value = e.value();
                         state
                             .write()
-                            .edit(|s| {
-                                s.title = if value.trim().is_empty() {
-                                    "Untitled script".into()
-                                } else {
-                                    value
-                                };
-                            });
+                            .edit(|s| s.title = value);
+                    },
+                    // An emptied title gets its fallback on leaving the
+                    // field, not while a new one is typed.
+                    onblur: move |_| {
+                        if state.peek().script().is_some_and(|s| s.title.trim().is_empty()) {
+                            state.write().edit(|s| s.title = "Untitled script".into());
+                        }
                     },
                 }
             }
@@ -1915,7 +2026,7 @@ fn TabletEditor(mut state: Signal<Ui>) -> Element {
                         class: "edit-slide-text",
                         aria_label: "Slide script",
                         maxlength: 100000,
-                        placeholder: "Type what you want to say…",
+                        placeholder: "Script text…",
                         value: "{slide.text}",
                         oninput: move |e| {
                             let value = e.value();
@@ -1929,7 +2040,7 @@ fn TabletEditor(mut state: Signal<Ui>) -> Element {
                         },
                     }
                     p { class: "edit-meta",
-                        "{count_of(count, \"word\")} · ~{duration} · [Directions in brackets aren’t read aloud]"
+                        "{count_of(count, \"word\")} · ~{duration} · [cues] not read"
                     }
                     div { class: "edit-actions",
                         button {
@@ -1960,8 +2071,7 @@ fn TabletEditor(mut state: Signal<Ui>) -> Element {
                 }
             } else {
                 div { class: "empty-state",
-                    strong { "No slides yet" }
-                    p { "Tap + Slide above to start writing." }
+                    strong { "No slides" }
                 }
             }
             button {
@@ -2038,70 +2148,46 @@ fn Prompter(mut state: Signal<Ui>) -> Element {
         })
         .unwrap_or_default();
     let (dot, dot_label) = if session.hearing() {
-        ("dot heard", "Hearing you")
+        ("dot heard", "Hearing")
     } else if session.phase.listening() {
         ("dot ok pulse", "Listening")
     } else {
-        ("dot", "Not listening")
+        ("dot", "Idle")
     };
     let times = if parts.is_empty() {
         String::new()
     } else {
         format!(
-            " · {} · ~{} left",
+            " · {} · -{}",
             format_elapsed(session.elapsed_ms),
             format_duration(session.time_left_ms())
         )
     };
     let cam = ui.camera.clone();
     let rec_time = format!("{}:{:02}", cam.seconds / 60, cam.seconds % 60);
-    let rec_status = if cam.recording.is_some() { format!("● REC {rec_time} · ") } else { String::new() };
-    let status = if ui.preview && !ui.voice_ready {
-        "Voice off · use Next to change slides"
-    } else if session.phase == Phase::Reading {
-        "Listening"
-    } else if session.phase == Phase::Rolling {
-        "Get ready"
-    } else if session.phase == Phase::Countdown {
-        "Next slide soon"
-    } else if session.phase == Phase::Holding {
-        "End of slide"
-    } else if session.phase == Phase::Finished {
-        "Take complete"
-    } else if session.phase == Phase::Paused {
-        "Paused"
-    } else {
-        "Ready"
-    };
+    let rec_status = if cam.recording.is_some() { "● REC · " } else { "" };
+    let voice_off = if ui.preview && !ui.voice_ready { "Voice off · " } else { "" };
     rsx! {
         main { class: if cam.on { "prompter camera-on" } else { "prompter" },
             header { class: "prompter-bar",
                 button {
                     class: "round-button",
                     aria_label: "Back to scripts",
-                    onclick: move |_| {
-                        let mut u = state.write();
-                        u.action("pause");
-                        u.session = None;
-                        if u.preview {
-                            u.tablet = false;
-                            u.preview = false;
-                        }
-                    },
+                    onclick: move |_| state.write().close_prompter(),
                     "‹"
                 }
                 div { class: "prompter-title",
                     strong { "{session.script.title}" }
                     small {
                         span { class: dot, role: "img", aria_label: dot_label }
-                        "{rec_status}{status} · Slide {number}/{total}{times}"
+                        "{rec_status}{voice_off}{number}/{total}{times}"
                     }
                 }
                 if cam.on && cam.recording.is_none() {
                     button {
                         class: "round-button",
                         aria_label: "Switch camera",
-                        title: if cam.front { "Use the back camera" } else { "Use the front camera" },
+                        title: if cam.front { "Back camera" } else { "Front camera" },
                         disabled: !cam.ready || cam.busy,
                         onclick: move |_| state.write().camera_flip(),
                         "⇄"
@@ -2109,9 +2195,9 @@ fn Prompter(mut state: Signal<Ui>) -> Element {
                 }
                 button {
                     class: if cam.on { "round-button camera-button on" } else { "round-button camera-button" },
-                    aria_label: if cam.on { "Turn camera off" } else { "Camera" },
+                    aria_label: if cam.on { "Camera off" } else { "Camera" },
                     aria_pressed: "{cam.on}",
-                    title: if cam.on { "Turn camera off" } else { "Record yourself with the script on top" },
+                    title: if cam.on { "Camera off" } else { "Camera" },
                     onclick: move |_| state.write().camera_toggle(),
                     "🎥"
                 }
@@ -2126,7 +2212,7 @@ fn Prompter(mut state: Signal<Ui>) -> Element {
                 }
                 button {
                     class: "round-button",
-                    aria_label: "Reading settings",
+                    aria_label: "Settings",
                     onclick: move |_| {
                         let mut u = state.write();
                         u.action("pause");
@@ -2137,9 +2223,9 @@ fn Prompter(mut state: Signal<Ui>) -> Element {
             }
             div { class: "progress", div { style: "width:{progress}%" } }
             if ui.pending.is_some() {
-                div { class: "notice", "PC edits waiting · they apply when you pause" }
+                div { class: "notice", "PC edits · pause to apply" }
             } else if ui.removed {
-                div { class: "notice", "Script removed on PC · this take is kept" }
+                div { class: "notice", "Script removed on PC" }
             }
             if !ui.message.is_empty() {
                 div { class: "message dark", role: "alert",
@@ -2165,8 +2251,18 @@ fn Prompter(mut state: Signal<Ui>) -> Element {
                 div {
                     class: "script-viewport",
                     id: "script-viewport",
-                    onwheel: move |_| state.write().follow = false,
-                    ontouchmove: move |_| state.write().follow = false,
+                    // Only the first event of a manual scroll: every write
+                    // re-renders the whole prompter.
+                    onwheel: move |_| {
+                        if state.peek().follow {
+                            state.write().follow = false;
+                        }
+                    },
+                    ontouchmove: move |_| {
+                        if state.peek().follow {
+                            state.write().follow = false;
+                        }
+                    },
                     div { class: "prompt-text", style: "{text_style}",
                         {
                             parts
@@ -2217,12 +2313,13 @@ fn Prompter(mut state: Signal<Ui>) -> Element {
                 }
                 if hint.is_some() {
                     div { class: "lost-hint", role: "status",
-                        span { "Lost your place? Next: “{hint_text}”" }
+                        span { "Next: “{hint_text}”" }
                         div {
                             button {
                                 class: "ghost-button",
+                                aria_label: "Sentence back",
                                 onclick: move |_| state.write().action("back_sentence"),
-                                "Sentence back"
+                                "↶ Sentence"
                             }
                             button {
                                 class: "ghost-button",
@@ -2236,69 +2333,56 @@ fn Prompter(mut state: Signal<Ui>) -> Element {
                     button {
                         class: "follow-pill",
                         onclick: move |_| state.write().follow = true,
-                        "↓ Follow my voice"
+                        "↓ Follow"
                     }
                 }
                 if let Some(number) = roll {
                     div { class: "overlay",
-                        span { class: "overlay-label", "Starting in" }
                         strong { "{number}" }
                         span { class: "overlay-note", "Take {take}" }
                         button {
                             class: "primary",
                             onclick: move |_| state.write().action("skip_roll"),
-                            "Start now"
-                        }
-                        button {
-                            class: "ghost-button",
-                            onclick: move |_| state.write().action("pause"),
-                            "Cancel"
+                            "Skip"
                         }
                     }
                 }
                 if let Some(number) = countdown {
                     div { class: "overlay",
-                        span { class: "overlay-label", "Next slide in" }
+                        span { class: "overlay-label", "Next slide" }
                         strong { "{number}" }
                         button {
                             class: "ghost-button",
                             onclick: move |_| state.write().action("next"),
-                            "Go now"
+                            "Now"
                         }
                     }
                 }
                 if session.phase == Phase::Finished {
                     div { class: "overlay",
-                        span { class: "overlay-label", "That’s a take" }
                         strong { class: "overlay-word", "Done" }
                         button {
                             class: "primary",
                             onclick: move |_| state.write().action("toggle"),
-                            "Read again"
+                            "Again"
                         }
                     }
                 }
                 if session.phase == Phase::Holding {
                     div { class: "overlay",
-                        span { class: "overlay-label", "Slide {number} of {total}" }
-                        strong { class: "overlay-word", "End of slide" }
+                        span { class: "overlay-label", "{number}/{total}" }
+                        strong { class: "overlay-word", "Hold" }
                         button {
                             class: "primary",
                             onclick: move |_| state.write().action("toggle"),
-                            "Next slide"
-                        }
-                        button {
-                            class: "ghost-button",
-                            onclick: move |_| state.write().action("retake"),
-                            "Retake"
+                            "Next"
                         }
                     }
                 }
                 if session.phase == Phase::Paused && session.resume_phase() == Phase::Countdown {
                     div { class: "overlay",
-                        span { class: "overlay-label", "Countdown paused" }
+                        span { class: "overlay-label", "Paused" }
                         strong { "{session.remaining_ms.div_ceil(1000)}" }
-                        span { class: "overlay-note", "Tap Resume when ready" }
                     }
                 }
             }
@@ -2317,14 +2401,14 @@ fn Prompter(mut state: Signal<Ui>) -> Element {
                 }
                 button {
                     class: "control",
-                    aria_label: "Retake this slide",
+                    aria_label: "Retake",
                     onclick: move |_| state.write().action("retake"),
                     span { class: "control-icon", "↺" }
                     span { class: "control-label", "Retake" }
                 }
                 button {
                     class: "control",
-                    aria_label: "Back one sentence",
+                    aria_label: "Sentence back",
                     onclick: move |_| state.write().action("back_sentence"),
                     span { class: "control-icon", "↶" }
                     span { class: "control-label", "Sentence" }
@@ -2443,76 +2527,81 @@ fn SettingSwitch(mut state: Signal<Ui>, label: String, field: String, on: bool) 
 }
 #[component]
 fn Overlays(mut state: Signal<Ui>) -> Element {
-    let ui = state.read().clone();
-    let end_text = end_of_slide_text(&ui.settings);
+    // Borrowed, not cloned: this renders on every state write, and a clone
+    // would copy the whole library each time.
+    let ui = state.read();
     rsx! {
         // Outside .prompt-mirror, whose transform would confine a fixed child.
         if now() < ui.flash_until {
             div { class: "sync-flash" }
         }
         if ui.help {
-            div { class: "modal-backdrop",
+            div {
+                class: "modal-backdrop",
+                onclick: move |_| state.write().help = false,
                 div {
                     class: "modal",
                     role: "dialog",
                     aria_modal: "true",
-                    aria_label: "Setup and help",
+                    aria_label: "Help",
+                    onclick: move |e| e.stop_propagation(),
                     div { class: "modal-heading",
-                        span { class: "eyebrow", "MAKE YOURSELF AT HOME" }
+                        h2 { "Help" }
                         button {
                             class: "icon-button",
-                            aria_label: "Close help",
-                            onclick: move | _ | state
-                                    .write().help = false,
+                            aria_label: "Close",
+                            onclick: move |_| state.write().help = false,
                             "×"
                         }
                     }
-                    h2 {
-                        "From your desk"
-                        br {}
-                        "to your next take."
-                    }
-                    ol {
-                        li {
-                            "Keep RustyPrompter open on your PC. Allow Private networks if Windows Firewall asks."
+                    table { class: "keys",
+                        tbody {
+                            tr {
+                                td { "Pair" }
+                                td { "Same Wi-Fi. Tablet: Connect, enter PC IP + code." }
+                            }
+                            tr {
+                                td { "[Cue]" }
+                                td { "Bracketed text is not read" }
+                            }
+                            tr {
+                                td { "PgDn  →  ↓" }
+                                td { "Start / next · hold: pause" }
+                            }
+                            tr {
+                                td { "PgUp  ←  ↑" }
+                                td { "Sentence back · hold: retake" }
+                            }
+                            tr {
+                                td { "Space  Enter" }
+                                td { "Start / pause" }
+                            }
+                            tr {
+                                td { "B  ." }
+                                td { "Pause" }
+                            }
+                            if ui.native {
+                                tr {
+                                    td { "Media keys" }
+                                    td { "Play / pause, next, previous" }
+                                }
+                            } else {
+                                tr {
+                                    td { "F11" }
+                                    td { "Full screen" }
+                                }
+                                tr {
+                                    td { "PC mic" }
+                                    td { "Windows Settings › Privacy › Microphone" }
+                                }
+                                tr {
+                                    td { "Data" }
+                                    td { "%LOCALAPPDATA%\\RustyPrompter" }
+                                }
+                            }
                         }
-                        li { "Connect your PC and tablet to the same private Wi-Fi network." }
-                        li {
-                            "On your tablet, choose Connect to PC. Enter the address and six-digit code shown in the studio."
-                        }
-                        li { "Choose a script and tap Start. Your voice sets the pace." }
                     }
-                    if !ui.native {
-                    p {
-                        strong { "No tablet? " }
-                        "Read on this PC follows your voice with the PC’s microphone, using the same offline voice model. Press F11 or ⛶ for full screen. If nothing is heard, allow desktop apps to use the microphone in Windows Settings › Privacy & security › Microphone."
-                    }
-                    }
-                    div { class: "help-note",
-                        strong { "A little room to be yourself." }
-                        p {
-                            "Pauses and short ad-libs are fine. Reaching the end of the spoken text {end_text}. If you skip the entire ending, tap Next."
-                        }
-                    }
-                    p {
-                        "Put directions in [brackets]. Edits made during a take wait until Pause or completion. Cached scripts and voice following work without Wi-Fi or the PC."
-                    }
-                    p {
-                        "Numbers can be spoken naturally: say “John three sixteen” for John 3:16, “five dollars” for $5 and “twenty first” for 21st."
-                    }
-                    p {
-                        "Countdown before a take: set it in Reading settings for a 3-2-1 countdown before each take, ending in a white flash you can use to sync a separate camera. Tap Start now to skip it. The microphone opens when the countdown starts, so the first time you use voice following the permission prompt appears during the countdown; once you allow it, the countdown starts again."
-                    }
-                    p {
-                        strong { "Remote & keys. " }
-                        "A Bluetooth clicker, pedal or keyboard can drive the prompter. Page Down, Right or Down arrow: start or next slide; hold it to pause or resume. Page Up, Left or Up arrow: back one sentence; hold it to retake the slide. Space or Enter: start or pause. B or the period key (a clicker’s blank-screen button): pause. On the tablet, media keys work too (play/pause, play, pause, next and previous track), and the volume keys can act as Next and Back if you turn on “Volume keys act as Next and Back”. Keys do nothing while a settings sheet or this help is open."
-                    }
-                    p {
-                        "Backup keeps your slides in an editable JSON file. Export text gives you a plain-text copy. Import accepts both. The Windows database lives in %LOCALAPPDATA%\\RustyPrompter."
-                    }
-                    p {
-                        "Built with Rust and Dioxus. Offline recognition by Vosk. License notices are included with your downloads. Audio is not recorded or uploaded. Sync is intended for a trusted private LAN."
-                    }
+                    p { "Audio stays on device. Sync: LAN only." }
                     if !ui.native {
                         button {
                             class: "danger secondary",
@@ -2520,7 +2609,7 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                                 state.write().confirm = Some("unpair".into());
                                 state.write().help = false;
                             },
-                            "Disconnect paired tablets"
+                            "Unpair tablets"
                         }
                     }
                 }
@@ -2543,15 +2632,10 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                         h2 { "Connect to PC" }
                         span {}
                     }
-                    ol { class: "steps",
-                        li { "Open RustyPrompter on your PC." }
-                        li { "Keep this phone on the same Wi-Fi." }
-                        li { "Type the IP and code shown on the PC. No http needed." }
-                    }
                     label { class: "field",
-                        span { "PC IP address" }
+                        span { "PC IP" }
                         input {
-                            aria_label: "PC IP address",
+                            aria_label: "PC IP",
                             r#type: "text",
                             inputmode: "decimal",
                             autocomplete: "off",
@@ -2564,7 +2648,7 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                         }
                     }
                     label { class: "field",
-                        span { "6-digit code" }
+                        span { "Code" }
                         input {
                             class: "code-input",
                             aria_label: "Pairing code",
@@ -2595,13 +2679,13 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                             );
                         },
                         if ui.pair_busy {
-                            "Connecting…"
+                            "Connecting"
                         } else {
                             "Connect"
                         }
                     }
-                    p { class: "hint",
-                        "Won’t connect? Allow RustyPrompter in Windows Firewall (Private networks), and turn off VPN or guest Wi-Fi on either device."
+                    if !ui.message.is_empty() {
+                        p { class: "hint", "Firewall: allow Private networks. VPN off." }
                     }
                 }
             }
@@ -2614,14 +2698,14 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                     class: "sheet settings-sheet",
                     role: "dialog",
                     aria_modal: "true",
-                    aria_label: "Reading settings",
+                    aria_label: "Settings",
                     onclick: move |e| e.stop_propagation(),
                     div { class: "sheet-bar",
                         span {}
-                        h2 { "Reading settings" }
+                        h2 { "Settings" }
                         button {
                             class: "round-button",
-                            aria_label: "Close settings",
+                            aria_label: "Close",
                             onclick: move |_| state.write().settings_open = false,
                             "×"
                         }
@@ -2629,7 +2713,7 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                     h3 { class: "setting-section", "Text" }
                     SettingSlider {
                         state,
-                        label: "Text size",
+                        label: "Size",
                         field: "font",
                         value: ui.settings.font_size,
                         min: 22.0,
@@ -2638,7 +2722,7 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                     }
                     SettingSlider {
                         state,
-                        label: "Line spacing",
+                        label: "Spacing",
                         field: "spacing",
                         value: ui.settings.line_spacing,
                         min: 1.0,
@@ -2647,7 +2731,7 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                     }
                     SettingSlider {
                         state,
-                        label: "Side margins",
+                        label: "Margins (%)",
                         field: "margins",
                         value: ui.settings.margins,
                         min: 2.0,
@@ -2656,7 +2740,7 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                     }
                     SettingSlider {
                         state,
-                        label: "Reading line position",
+                        label: "Line position (%)",
                         field: "guide",
                         value: ui.settings.guide,
                         min: 15.0,
@@ -2666,7 +2750,7 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                     h3 { class: "setting-section", "Screen" }
                     if ui.native {
                     div { class: "setting-group",
-                        span { class: "setting-name", "Screen rotation" }
+                        span { class: "setting-name", "Rotation" }
                         div { class: "segmented", role: "radiogroup",
                             {
                                 [("auto", "Auto"), ("portrait", "Portrait"), ("landscape", "Landscape")]
@@ -2693,18 +2777,18 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                     }
                     }
                     div { class: "setting-group switches",
-                        SettingSwitch { state, label: "Show reading line", field: "guide", on: ui.settings.show_guide }
-                        SettingSwitch { state, label: "Mirror left–right", field: "mirror_x", on: ui.settings.mirror_x }
-                        SettingSwitch { state, label: "Flip upside down", field: "mirror_y", on: ui.settings.mirror_y }
+                        SettingSwitch { state, label: "Reading line", field: "guide", on: ui.settings.show_guide }
+                        SettingSwitch { state, label: "Mirror", field: "mirror_x", on: ui.settings.mirror_x }
+                        SettingSwitch { state, label: "Flip", field: "mirror_y", on: ui.settings.mirror_y }
                     }
-                    h3 { class: "setting-section", "Starting and ending a slide" }
+                    h3 { class: "setting-section", "Slides" }
                     div { class: "setting-group switches",
-                        SettingSwitch { state, label: "Hold at end of slide", field: "hold_at_end", on: ui.settings.hold_at_end }
+                        SettingSwitch { state, label: "Hold at end", field: "hold_at_end", on: ui.settings.hold_at_end }
                     }
                     if !ui.settings.hold_at_end {
                         SettingSlider {
                             state,
-                            label: "Countdown to next slide (s)",
+                            label: "Slide countdown (s)",
                             field: "countdown_secs",
                             value: ui.settings.countdown_secs,
                             min: 1.0,
@@ -2714,7 +2798,7 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                     }
                     SettingSlider {
                         state,
-                        label: "Countdown before a take (s)",
+                        label: "Pre-roll (s)",
                         field: "pre_roll_secs",
                         value: ui.settings.pre_roll_secs,
                         min: 0.0,
@@ -2723,22 +2807,22 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                     }
                     if ui.settings.pre_roll_secs > 0.0 {
                         div { class: "setting-group switches",
-                            SettingSwitch { state, label: "White flash when the take starts", field: "sync_flash", on: ui.settings.sync_flash }
+                            SettingSwitch { state, label: "Sync flash", field: "sync_flash", on: ui.settings.sync_flash }
                         }
                     }
-                    h3 { class: "setting-section", "Voice following" }
+                    h3 { class: "setting-section", "Voice" }
                     SettingSlider {
                         state,
-                        label: "Highlight runs ahead (s)",
+                        label: "Mic delay (s)",
                         field: "highlight_lead",
                         value: ui.settings.highlight_lead,
                         min: 0.0,
-                        max: 1.5,
+                        max: 2.0,
                         step: 0.1,
                     }
                     SettingSlider {
                         state,
-                        label: "Speaking pace (wpm)",
+                        label: "Pace (wpm)",
                         field: "speaking_wpm",
                         value: ui.settings.speaking_wpm,
                         min: 80.0,
@@ -2746,12 +2830,12 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                         step: 5.0,
                     }
                     div { class: "setting-group switches",
-                        SettingSwitch { state, label: "Show next words if I lose my place", field: "lost_hint_popup", on: ui.settings.lost_hint_popup }
+                        SettingSwitch { state, label: "Lost-place hint", field: "lost_hint_popup", on: ui.settings.lost_hint_popup }
                     }
                     if ui.settings.lost_hint_popup {
                         SettingSlider {
                             state,
-                            label: "Show them after (s)",
+                            label: "Hint delay (s)",
                             field: "lost_place_secs",
                             value: ui.settings.lost_place_secs,
                             min: 2.0,
@@ -2760,22 +2844,21 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                         }
                     }
                     div { class: "setting-group switches",
-                        SettingSwitch { state, label: "Follow me when I re-read", field: "voice_resync", on: ui.settings.voice_resync }
+                        SettingSwitch { state, label: "Follow re-reads", field: "voice_resync", on: ui.settings.voice_resync }
                         if ui.native {
-                            SettingSwitch { state, label: "Volume keys act as Next and Back", field: "volume_keys", on: ui.settings.volume_keys }
+                            SettingSwitch { state, label: "Volume keys: next / sentence back", field: "volume_keys", on: ui.settings.volume_keys }
                         }
-                        SettingSwitch { state, label: "Listen only for this script’s words (beta)", field: "script_grammar", on: ui.settings.script_grammar }
+                        SettingSwitch { state, label: "Script-only vocabulary (beta)", field: "script_grammar", on: ui.settings.script_grammar }
                     }
                     if ui.session.is_some() {
                         button {
                             class: "ghost-button wide",
-                            aria_label: "Restart slide set from the top",
                             onclick: move |_| {
                                 let mut u = state.write();
                                 u.action("restart");
                                 u.settings_open = false;
                             },
-                            "From the top"
+                            "Restart script"
                         }
                     }
                     button {
@@ -2786,27 +2869,27 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                 }
             }
         }
-        if let Some(kind) = ui.confirm {
+        if let Some(kind) = ui.confirm.clone() {
             div { class: "modal-backdrop",
                 div {
                     class: "modal",
                     role: "dialog",
                     aria_modal: "true",
-                    aria_label: "Confirm action",
+                    aria_label: "Confirm",
                     h2 {
                         if kind == "unpair" {
-                            "Disconnect paired tablets?"
+                            "Unpair tablets?"
                         } else if kind == "script" {
-                            "Delete this script?"
+                            "Delete script?"
                         } else {
-                            "Delete this slide?"
+                            "Delete slide?"
                         }
                     }
                     p {
                         if kind == "unpair" {
-                            "Cached scripts stay on the tablet. It will need the new code to sync again."
+                            "Tablets need a new code to sync."
                         } else {
-                            "This removes the selected content. Export a backup first if you want to keep it."
+                            "Can’t be undone."
                         }
                     }
                     div { class: "modal-actions",
@@ -2814,7 +2897,7 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                             class: "secondary",
                             onclick: move |
                                     _ | state.write().confirm = None,
-                            "Keep it"
+                            "Cancel"
                         }
                         button {
                             class: "primary destructive",
@@ -2845,44 +2928,49 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                                             if u.dirty {
                                                 None
                                             } else if action == "unpair" {
-                                                Some(("/api/unpair".into(), "POST"))
+                                                Some((String::from("/api/unpair"), "POST", None))
                                             } else {
                                                 u.script()
                                                     .map(|s| (
                                                         format!("/api/scripts/{}?revision={}", s.id, s.revision),
                                                         "DELETE",
+                                                        Some(s.id.clone()),
                                                     ))
                                             }
                                         };
-                                        if let Some((path, method)) = request {
+                                        if let Some((path, method, deleted)) = request {
+                                            // Closed before the request, so a second
+                                            // click cannot send it again.
+                                            state.write().confirm = None;
                                             match fetch_json(&path, method, None).await {
                                                 Ok(_) => {
-                                                    let mut u = state.write();
-                                                    if action == "script" {
-                                                        let id = u.selected.clone();
+                                                    // The script the request named, not
+                                                    // whatever is selected by now.
+                                                    if let Some(id) = deleted {
+                                                        let mut u = state.write();
                                                         u.library.scripts.retain(|s| s.id != id);
-                                                        u.selected = u
-                                                            .library
-                                                            .scripts
-                                                            .first()
-                                                            .map(|s| s.id.clone())
-                                                            .unwrap_or_default();
-                                                        u.selected_slide = 0;
+                                                        if u.selected == id {
+                                                            u.selected = u
+                                                                .library
+                                                                .scripts
+                                                                .first()
+                                                                .map(|s| s.id.clone())
+                                                                .unwrap_or_default();
+                                                            u.selected_slide = 0;
+                                                        }
                                                     }
-                                                    u.confirm = None;
                                                 }
                                                 Err(e) => state.write().message = e,
                                             }
                                         } else {
-                                            state.write().message = "Wait for your changes to finish saving first."
-                                                .into();
+                                            state.write().message = "Saving. Retry shortly.".into();
                                             state.write().confirm = None;
                                         }
                                     }
                                 });
                             },
                             if kind == "unpair" {
-                                "Disconnect"
+                                "Unpair"
                             } else {
                                 "Delete"
                             }
@@ -2891,18 +2979,15 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                 }
             }
         }
-        if let Some(recovery) = ui.recovery {
+        if let Some(recovery) = &ui.recovery {
             div { class: "modal-backdrop",
                 div {
                     class: "modal",
                     role: "dialog",
                     aria_modal: "true",
-                    aria_label: "Recover unsaved draft",
-                    span { class: "eyebrow", "NOTHING LOST" }
-                    h2 { "Pick up where you left off?" }
-                    p {
-                        "There’s an unsaved draft of “{recovery.title}” from your previous session."
-                    }
+                    aria_label: "Recover draft",
+                    h2 { "Recover draft?" }
+                    p { "Unsaved draft: “{recovery.title}”" }
                     div { class: "modal-actions",
                         button {
                             class: "secondary",
@@ -2910,7 +2995,7 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                                 local_set("rusty:draft", "");
                                 state.write().recovery = None;
                             },
-                            "Discard draft"
+                            "Discard"
                         }
                         button {
                             class: "primary",
@@ -2918,21 +3003,39 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                             onclick: move |_| {
                                 let mut u = state.write();
                                 if let Some(mut s) = u.recovery.take() {
-                                    s.revision = u
-                                        .library
-                                        .scripts
-                                        .iter()
-                                        .find(|x| x.id == s.id)
-                                        .map(|x| x.revision)
-                                        .unwrap_or(0);
-                                    u.library.scripts.retain(|x| x.id != s.id);
+                                    let saved = u.library.scripts.iter().find(|x| x.id == s.id).cloned();
+                                    match saved {
+                                        // Already saved as drafted: nothing to restore.
+                                        Some(x) if x.title == s.title && x.slides == s.slides => {
+                                            local_set("rusty:draft", "");
+                                            u.selected = x.id;
+                                            u.selected_slide = 0;
+                                            return;
+                                        }
+                                        // Changed elsewhere since the draft was written:
+                                        // keep both, the draft as a new script.
+                                        Some(x) if x.revision != s.revision => {
+                                            s.id = uuid();
+                                            s.revision = 0;
+                                            s.title = format!(
+                                                "{} (recovered)",
+                                                s.title.chars().take(182).collect::<String>(),
+                                            );
+                                            for slide in &mut s.slides {
+                                                slide.id = uuid();
+                                            }
+                                        }
+                                        Some(_) => u.library.scripts.retain(|x| x.id != s.id),
+                                        // Deleted elsewhere, or never saved.
+                                        None => s.revision = 0,
+                                    }
                                     u.selected = s.id.clone();
                                     u.selected_slide = 0;
                                     u.library.scripts.push(s);
                                     u.changed();
                                 }
                             },
-                            "Restore draft"
+                            "Restore"
                         }
                     }
                 }

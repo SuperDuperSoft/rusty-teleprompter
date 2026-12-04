@@ -11,12 +11,14 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT.parent / '.tools/rustyprompter'
 TOOLS.mkdir(parents=True, exist_ok=True)
 
-def download(url, name):
+def download(url, name, sha256=None):
     target = TOOLS / name
     if not target.exists():
         print('Downloading ' + name, flush=True)
         partial = target.with_suffix(target.suffix + '.part')
         subprocess.run(['curl.exe', '-fLsS', '--retry', '2', '--max-time', '300', url, '-o', str(partial)], check=True)
+        if sha256 and hashlib.sha256(partial.read_bytes()).hexdigest() != sha256:
+            partial.unlink(); raise RuntimeError(name + ' failed its checksum; run again')
         partial.replace(target)
     return target
 
@@ -32,7 +34,7 @@ subprocess.run([str(rustup), 'target', 'add', 'wasm32-unknown-unknown'], env=env
 subprocess.run([str(rustup), 'component', 'add', 'rustfmt', 'clippy'], env=env, check=True)
 
 if not (TOOLS / 'w64devkit/bin/gcc.exe').exists():
-    archive = download('https://github.com/skeeto/w64devkit/releases/download/v2.11.0/w64devkit-x64-2.11.0.7z.exe', 'w64devkit.7z.exe')
+    archive = download('https://github.com/skeeto/w64devkit/releases/download/v2.11.0/w64devkit-x64-2.11.0.7z.exe', 'w64devkit.7z.exe', '54c2bb9962e8a30c8270e34c5efc3d5fee579f53087fa7d435b95fbba2af7b2b')
     subprocess.run([str(archive), '-y', '-o' + str(TOOLS)], check=True)
 
 if not (TOOLS / 'dx/dx.exe').exists():

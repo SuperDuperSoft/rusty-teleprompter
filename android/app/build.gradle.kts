@@ -6,11 +6,11 @@ android {
         applicationId = "com.rustyprompter.app"
         minSdk = 30
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.2.0"
+        versionCode = 6
+        versionName = "1.3.0"
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86_64") }
     }
-    signingConfigs { create("localRelease") { storeFile = file("../../.signing/rustyprompter.jks"); storePassword = System.getenv("RUSTYPROMPTER_STORE_PASSWORD") ?: ""; keyAlias = "rustyprompter"; keyPassword = storePassword } }
+    signingConfigs { create("localRelease") { storeFile = file(System.getenv("RUSTYPROMPTER_KEYSTORE")?.takeIf { it.isNotBlank() } ?: "../../.signing/rustyprompter.jks"); storePassword = System.getenv("RUSTYPROMPTER_STORE_PASSWORD") ?: ""; keyAlias = "rustyprompter"; keyPassword = storePassword } }
     buildTypes { release { isMinifyEnabled = false; signingConfig = signingConfigs.getByName("localRelease") } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }

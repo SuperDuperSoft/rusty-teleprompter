@@ -34,7 +34,13 @@ window.qaUpdate=()=>{window.qaLibrary=JSON.parse(JSON.stringify(window.qaLibrary
 controls='''<div style="position:fixed;bottom:4px;right:4px;z-index:999;background:#fff4d9;color:#342b1d;padding:5px;border:1px solid #ae8d50;font:10px Arial;display:flex;flex-wrap:wrap;gap:3px;max-width:calc(100vw - 16px)" id="qa-controls"><button onclick="qaSpeak(0)">Speak slide one</button><button onclick="qaSpeak(1)">Speak slide two</button><button onclick="qaSpeakStale()">Speak stale take</button><button onclick="qaUpdate()">Queue PC update</button><button onclick="window.__rustyEvents.push({type:'pause'})">Background app</button><button onclick="qaPedalTap()">Pedal tap</button><button onclick="qaPedalHold()">Pedal hold</button><button onclick="qaBouncy()">Bouncy clicker</button><button onclick="qaVerse()">Speak verse</button><button onclick="qaMumble()">Mumble</button><button onclick="qaUnk()">Speak unk</button><span id="qa-audio">Microphone: stopped</span><span id="qa-native">Native: none</span><button onclick="document.getElementById('qa-controls').hidden=true">Hide test controls</button></div>'''
 index=(web/'index.html').read_text(encoding='utf-8').replace('<head>','<head>'+script).replace('</body>',controls+'</body>')
 (web/'assets/qa-tablet.html').write_text(index,encoding='utf-8')
-exe=folder/'RustyPrompter-QA.exe';shutil.copy2(ROOT/'target/release/rusty-companion.exe',exe)
+subprocess.run(['taskkill','/F','/IM','RustyPrompter-QA.exe'],capture_output=True)
+exe=folder/'RustyPrompter-QA.exe'
+for attempt in range(20):
+ try:shutil.copy2(ROOT/'target/release/rusty-companion.exe',exe);break
+ except PermissionError:
+  if attempt==19:raise
+  time.sleep(.1)
 ready=folder/'ready.json'
 if ready.exists():ready.unlink()
 process=subprocess.Popen([str(exe),'--headless','--port','8877','--data',str(folder/'data'),'--web',str(web),'--ready-file',str(ready)],creationflags=subprocess.CREATE_NO_WINDOW)
@@ -43,4 +49,6 @@ for _ in range(100):
  if ready.exists():break
  if process.poll()is not None:raise RuntimeError('Rust QA server stopped before becoming ready.')
  time.sleep(.1)
+else:
+ process.kill();raise RuntimeError('Rust QA server was not ready within 10 seconds.')
 print(ready.read_text())

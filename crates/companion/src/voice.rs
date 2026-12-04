@@ -53,10 +53,10 @@ impl Voice {
     pub fn status_event(&self) -> Value {
         match &*self.status.lock().unwrap() {
             Status::Idle | Status::Loading => {
-                json!({"type":"voice","ready":false,"message":"Preparing offline voice model…"})
+                json!({"type":"voice","ready":false,"message":"Loading voice…"})
             }
             Status::Ready(_) => {
-                json!({"type":"voice","ready":true,"message":"Offline voice model ready"})
+                json!({"type":"voice","ready":true,"message":"Voice ready"})
             }
             Status::Failed(message) => json!({"type":"voice","ready":false,"message":message}),
         }
@@ -84,10 +84,11 @@ impl Voice {
         })
     }
 }
+const NO_START: &str = "Voice model could not start.";
 /// Transcribes 16 kHz mono samples; backs `--voice-test` in packaging checks.
 pub fn transcribe(folder: &std::path::Path, samples: &[i16]) -> Result<String, String> {
     let model = Model::load(folder)?;
-    let recognizer = model.recognizer(None).ok_or("The offline voice model could not start.")?;
+    let recognizer = model.recognizer(None).ok_or(NO_START)?;
     let mut text = Vec::new();
     for chunk in samples.chunks(1600) {
         if recognizer.accept(chunk) {
@@ -136,12 +137,12 @@ fn listen(
         Some(r) => r,
         None => {
             if grammar.is_some() {
-                let _ = events.send(json!({"type":"grammar_error","message":"Script vocabulary is not supported by this voice model. Using full vocabulary."}));
+                let _ = events.send(json!({"type":"grammar_error","message":"Script vocabulary unavailable. Using full vocabulary."}));
             }
             match model.recognizer(None) {
                 Some(r) => r,
                 None => {
-                    let _ = events.send(json!({"type":"audio_error","message":"The offline voice model could not start."}));
+                    let _ = events.send(json!({"type":"audio_error","message":NO_START}));
                     return;
                 }
             }
@@ -193,7 +194,7 @@ fn capture(
     use windows_sys::Win32::Media::Audio::*;
     const SAMPLES: usize = 1600; // 100 ms at 16 kHz
     const BUFFERS: usize = 4;
-    const NO_MIC: &str = "No microphone found. Plug one in, and allow desktop apps to use the microphone in Windows Settings › Privacy & security › Microphone.";
+    const NO_MIC: &str = "No microphone. Check Windows Settings › Privacy & security › Microphone.";
     let format = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_PCM as u16,
         nChannels: 1,
@@ -258,7 +259,7 @@ fn capture(
                 }
             }
             if waveInAddBuffer(handle, h, size) != 0 {
-                result = Err("The microphone stopped. Check that it is still plugged in.".into());
+                result = Err("Microphone stopped. Is it plugged in?".into());
             }
             next = (next + 1) % BUFFERS;
         }
@@ -279,7 +280,7 @@ fn capture(
     _: &AtomicBool,
     _: &mut usize,
 ) -> Result<(), String> {
-    Err("Reading on this computer needs Windows.".into())
+    Err("Reading on this PC needs Windows.".into())
 }
 
 use std::ffi::{c_char, c_float, c_int, c_short, c_void, CStr, CString};
@@ -340,17 +341,18 @@ unsafe impl Send for Model {}
 unsafe impl Sync for Model {}
 impl Model {
     fn load(folder: &std::path::Path) -> Result<Self, String> {
-        let missing = "Offline voice files are missing. Extract all files from the Windows ZIP together, including the voice folder.";
+        let missing = "Voice files missing. Extract the whole ZIP, including the voice folder.";
         let dll = if cfg!(windows) { "libvosk.dll" } else { "libvosk.so" };
         let model_folder = folder.join("model-en-us");
         if !folder.join(dll).exists() || !model_folder.join("am/final.mdl").exists() {
             return Err(missing.into());
         }
         let api = Api::load(&folder.join(dll)).map_err(|_| missing.to_string())?;
-        let path = CString::new(model_folder.to_string_lossy().as_bytes()).map_err(|_| missing.to_string())?;
+        let path = model_path(&model_folder)
+            .ok_or("Voice can't load from this folder. Move RustyPrompter to a plain path like C:\\RustyPrompter.")?;
         let model = unsafe { (api.model_new)(path.as_ptr()) };
         if model.is_null() {
-            return Err("Offline voice model could not load. Close other apps and reopen RustyPrompter.".into());
+            return Err("Voice model could not load. Close other apps and reopen RustyPrompter.".into());
         }
         let graph = model_folder.join("graph");
         Ok(Self {
@@ -374,6 +376,51 @@ impl Model {
             raw,
         })
     }
+}
+/// The model folder in a form libvosk can open. On Windows libvosk opens
+/// files through the ANSI code page, so UTF-8 only works for ASCII paths.
+#[cfg(windows)]
+fn model_path(folder: &std::path::Path) -> Option<CString> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{Globalization::*, Storage::FileSystem::GetShortPathNameW};
+    let text = folder.to_string_lossy();
+    // 65001: Windows itself is set to UTF-8.
+    if text.is_ascii() || unsafe { GetACP() } == 65001 {
+        return CString::new(text.as_bytes()).ok();
+    }
+    let wide: Vec<u16> = folder.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both calls read the NUL-terminated `wide` and write at most the
+    // given length into buffers that live until they return.
+    unsafe {
+        let mut ansi = vec![0u8; wide.len() * 4];
+        let mut lossy = 0;
+        let len = WideCharToMultiByte(
+            CP_ACP,
+            WC_NO_BEST_FIT_CHARS,
+            wide.as_ptr(),
+            -1,
+            ansi.as_mut_ptr(),
+            ansi.len() as i32,
+            std::ptr::null(),
+            &mut lossy,
+        );
+        if len > 0 && lossy == 0 {
+            ansi.truncate(len as usize - 1);
+            return CString::new(ansi).ok();
+        }
+        // Names the code page can't spell usually still have an 8.3 short name.
+        let mut short = vec![0u16; 1024];
+        let len = GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), short.len() as u32) as usize;
+        let short = String::from_utf16(short.get(..len)?).ok()?;
+        if len == 0 || !short.is_ascii() {
+            return None;
+        }
+        CString::new(short).ok()
+    }
+}
+#[cfg(not(windows))]
+fn model_path(folder: &std::path::Path) -> Option<CString> {
+    CString::new(folder.to_string_lossy().as_bytes()).ok()
 }
 impl Drop for Model {
     fn drop(&mut self) {
@@ -402,5 +449,35 @@ impl Recognizer {
 impl Drop for Recognizer {
     fn drop(&mut self) {
         unsafe { (self.api.recognizer_free)(self.raw) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model_path;
+
+    #[test]
+    fn plain_model_paths_are_passed_unchanged() {
+        let folder = std::path::Path::new("voice").join("model-en-us");
+        let path = model_path(&folder).unwrap();
+        assert_eq!(path.as_bytes(), folder.to_string_lossy().as_bytes());
+    }
+
+    /// libvosk opens files the way `GetFileAttributesA` does, so whatever
+    /// `model_path` returns must name the folder for that call.
+    #[cfg(windows)]
+    #[test]
+    fn model_paths_with_other_letters_open_through_the_ansi_code_page() {
+        use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesA, INVALID_FILE_ATTRIBUTES};
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["Jos\u{e9}", "user\u{4e2d}", "\u{442}\u{435}\u{441}\u{442} model"] {
+            let folder = dir.path().join(name).join("model-en-us");
+            std::fs::create_dir_all(&folder).unwrap();
+            // None only where the drive keeps no 8.3 short names.
+            if let Some(path) = model_path(&folder) {
+                let found = unsafe { GetFileAttributesA(path.as_ptr() as *const u8) };
+                assert_ne!(found, INVALID_FILE_ATTRIBUTES, "{name}: {path:?}");
+            }
+        }
     }
 }

@@ -100,3 +100,33 @@ fn the_readers_own_words_do_not_move_the_cursor_far() {
     assert!(mean(&all, |r| r.ahead) < 0.01);
     assert!(all.iter().all(|r| r.worst_ahead <= 8));
 }
+
+/// The smooth reading position, which the prompter scrolls by.
+fn flow(s: &Session) -> Option<usize> {
+    s.flow_after(0).map(|(f, _)| f.floor() as usize)
+}
+#[test]
+fn the_line_being_said_stays_on_the_reading_line() {
+    // The prompter scrolls by the flow, so its error is how far the text sits
+    // from the reading line while the reader talks.
+    let cases = [
+        ("typical mic", Options::default()),
+        ("slow mic", Options { latency: (600, 1100), partial_every: 350, ..Options::default() }),
+        ("fast reader", Options { wpm: 190.0, ..Options::default() }),
+        ("slow reader", Options { wpm: 110.0, ..Options::default() }),
+    ];
+    let results: Vec<_> = cases.iter().map(|(name, o)| (*name, runs(*o, flow))).collect();
+    for (name, all) in &results {
+        show(&format!("flow, {name}"), all);
+    }
+    for (name, all) in &results {
+        assert!(mean(all, |r| r.mean).abs() < 0.8, "{name}: drifts from the voice");
+        // A mic much later than the default assumption trails a little more;
+        // the Microphone delay setting is the dial for such a device.
+        let trail = if *name == "slow mic" { 0.25 } else { 0.08 };
+        assert!(mean(all, |r| r.behind) < trail, "{name}: trails the voice");
+        assert!(mean(all, |r| r.ahead) < 0.02, "{name}: runs away from the voice");
+        assert!(all.iter().all(|r| r.backward_moves == 0), "{name}: slid back");
+        assert!(all.iter().all(|r| r.biggest_step <= 3), "{name}: jumped instead of gliding");
+    }
+}

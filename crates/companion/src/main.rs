@@ -47,7 +47,7 @@ async fn main() {
         return;
     }
     if let Err(e) = run().await {
-        #[cfg(windows)] window::error(&format!("RustyPrompter could not start.\n\n{e:#}\n\nIf it is already running, close the other companion window first."));
+        #[cfg(windows)] window::error(&format!("RustyPrompter could not start.\n\n{e:#}\n\nAlready running? Close the other window."));
         #[cfg(not(windows))]
         eprintln!("{e:#}");
     }
@@ -71,10 +71,10 @@ async fn run() -> anyhow::Result<()> {
         "0.0.0.0"
     };
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
-    let folder = arg("--data").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into()))
-            .join("RustyPrompter")
-    });
+    let folder = match arg("--data") {
+        Some(folder) => PathBuf::from(folder),
+        None => rusty_companion::paths::data_folder()?,
+    };
     let web = web_folder();
     let voice = arg("--voice")
         .map(PathBuf::from)
@@ -91,7 +91,9 @@ async fn run() -> anyhow::Result<()> {
     if std::env::args().any(|a| a == "--headless") {
         server.await??;
     } else {
-        webbrowser::open(&state.launch_url())?;
+        // No browser is not fatal: the window's button can try again, and
+        // tablets sync without the editor.
+        let _ = webbrowser::open(&state.launch_url());
         #[cfg(windows)]
         window::run(state);
         #[cfg(not(windows))]

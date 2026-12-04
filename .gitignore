@@ -1,6 +1,7 @@
 /target/
 /dist/
 /.signing/
+/.signing-backup/
 /android/.gradle/
 /android/**/build/
 /android/local.properties

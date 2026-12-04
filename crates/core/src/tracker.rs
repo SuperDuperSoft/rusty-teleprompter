@@ -46,7 +46,7 @@ const SETTLE: usize = 20;
 /// How far ahead of the heard words the script is searched.
 const AHEAD: usize = 600;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Step {
     Start,
     Match,
@@ -63,6 +63,28 @@ struct Pair {
     index: usize,
     common: bool,
 }
+
+/// The alignment's tables, kept between calls so each partial does not
+/// allocate them again. Only the allocation matters between calls (every
+/// call refills them); a clone starts empty and Debug shows only the size.
+#[derive(Default)]
+struct Scratch {
+    score: Vec<f64>,
+    step: Vec<Step>,
+    origin: Vec<u32>,
+}
+impl Clone for Scratch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl std::fmt::Debug for Scratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Scratch({} cells)", self.score.len())
+    }
+}
+/// Tables larger than this (a very long utterance) are not kept.
+const SCRATCH_KEEP: usize = (ROWS + 1) * (ROWS + AHEAD + 1);
 
 #[derive(Clone, Debug)]
 pub struct Tracker {
@@ -88,8 +110,12 @@ pub struct Tracker {
     end_pending: bool,
     back_end: Option<usize>,
     back_votes: usize,
+    /// The last backward search: ((position, words searched), where it
+    /// landed). An unchanged partial would only repeat it.
+    back_cache: Option<((usize, usize), Option<usize>)>,
     context: Vec<String>,
     cleanup: Cleanup,
+    scratch: Scratch,
 }
 impl Tracker {
     pub fn new(text: &str) -> Self {
@@ -109,7 +135,9 @@ impl Tracker {
             end_pending: false,
             back_end: None,
             back_votes: 0,
+            back_cache: None,
             context: vec![],
+            scratch: Scratch::default(),
         }
     }
     fn at(&self) -> isize {
@@ -130,15 +158,32 @@ impl Tracker {
         self.end_pending = false;
         self.back_end = None;
         self.back_votes = 0;
+        self.back_cache = None;
         self.context.clear();
+    }
+    /// The recognizer closed its utterance: the next words heard start a
+    /// new one. `accept` does this itself for a final; call it when a final
+    /// carried no words and so was never passed to `accept`.
+    pub fn end_utterance(&mut self) {
+        self.settled.clear();
+        self.last_tokens.clear();
+        self.anchor = self.at();
+        self.used_row = 0;
+        self.far_seen = None;
+        self.end_pending = false;
+        self.back_cache = None;
     }
     pub fn accept(&mut self, hypothesis: &str, is_final: bool) -> Option<usize> {
         let before = std::mem::take(&mut self.last_outcome);
         // Back votes only survive into the very next call.
         let back_end = self.back_end.take();
         let back_votes = std::mem::take(&mut self.back_votes);
+        let back_cache = self.back_cache.take();
         let incoming = tokens(&unk_re().replace_all(hypothesis, format!(" {UNK} ")));
         if incoming.is_empty() || self.words.is_empty() {
+            if is_final {
+                self.end_utterance();
+            }
             return self.position;
         }
         let mut heard = self.context.clone();
@@ -146,6 +191,9 @@ impl Tracker {
         heard.extend(incoming);
         self.cleanup.apply(&mut heard, &mut fresh_from);
         if fresh_from >= heard.len() {
+            if is_final {
+                self.end_utterance();
+            }
             return self.position;
         }
         let utterance = heard.split_off(fresh_from);
@@ -161,12 +209,33 @@ impl Tracker {
             return self.position;
         }
         let reached_end = std::mem::take(&mut self.end_pending);
-        // The recognizer started a new utterance if the settled words are gone.
+        // The settled words changed: the recognizer revised them, or started
+        // a new utterance.
         if !utterance.starts_with(&self.settled) {
-            self.settled.clear();
-            self.anchor = self.at();
-            self.used_row = 0;
-            self.far_seen = None;
+            let n = self.settled.len();
+            let same = |(a, b): &(&String, &String)| a == b;
+            let lcp = utterance.iter().zip(&self.settled).take_while(same).count();
+            let kept = utterance.iter().zip(&self.settled).filter(same).count();
+            // After a reset the whole utterance was set aside, unstable newest
+            // word included; a long utterance settles only words SETTLE back.
+            let set_aside = self.last_tokens.len() < n + SETTLE;
+            if set_aside && n > 3 && lcp + 3 >= n && utterance.len() + 1 >= n {
+                // Only the newest set-aside words changed: they are new evidence.
+                self.settled.truncate(lcp);
+                if self.used_row > 0 {
+                    self.used_row += n - lcp;
+                }
+            } else if utterance.len() >= n && kept * 2 > n {
+                // An older word was revised: the same stretch stays used up.
+                self.settled.clear();
+                self.settled.extend_from_slice(&utterance[..n]);
+            } else {
+                // A new utterance.
+                self.settled.clear();
+                self.anchor = self.at();
+                self.used_row = 0;
+                self.far_seen = None;
+            }
         }
         let pos = self.at();
         let work = &utterance[self.settled.len()..];
@@ -203,6 +272,9 @@ impl Tracker {
             } else {
                 count >= 5 && content >= 3 && count * 3 >= span * 2
             };
+            // Words that also fit right here are a repeated phrase, not a
+            // skip: the reader saying words the tracker already counted.
+            let proven = proven && !self.fits_here(run, pos);
             if gap > NEAR && !proven {
                 pending |= count >= 2;
                 break;
@@ -276,11 +348,18 @@ impl Tracker {
         // Words the script ahead cannot explain may be the reader going back.
         if !advanced && self.allow_back {
             let unexplained = &work[self.used_row.min(work.len())..];
-            let back = self
-                .position
-                .filter(|_| unexplained.len() >= 5)
-                .and_then(|p| self.back_candidate(unexplained, p));
-            if let Some(Back { end, .. }) = back {
+            let mut back = None;
+            if let Some(p) = self.position.filter(|_| unexplained.len() >= 5) {
+                // On a repeat the same words are searched from the same
+                // place (same utterance, same tail length): reuse the answer.
+                let key = (p, unexplained.len());
+                back = match back_cache {
+                    Some((k, end)) if repeat && k == key => end,
+                    _ => self.back_candidate(unexplained, p).map(|b| b.end),
+                };
+                self.back_cache = Some((key, back));
+            }
+            if let Some(end) = back {
                 let votes = if back_end.is_some_and(|b| b.abs_diff(end) <= 2) {
                     back_votes + 1
                 } else {
@@ -309,6 +388,7 @@ impl Tracker {
             self.used_row = 0;
             self.far_seen = None;
             self.end_pending = false;
+            self.back_cache = None;
             return self.position;
         }
         if self.last_outcome != Outcome::Back {
@@ -327,6 +407,35 @@ impl Tracker {
         }
         self.position
     }
+    /// True when most of the words of `run` (a far match) also appear, in
+    /// order, among the script words around `pos`. A misheard word can carry
+    /// the position a word or two past a phrase the reader is still saying;
+    /// the rest of that phrase must not then "prove" a jump to a later copy.
+    fn fits_here(&self, run: &[Pair], pos: isize) -> bool {
+        let next = (pos + 1) as usize;
+        // A misheard word carries the position at most NEAR words too far.
+        let from = next.saturating_sub(NEAR);
+        let to = (next + NEAR).min(run[0].index).min(self.words.len());
+        if from >= to {
+            return false;
+        }
+        let near = &self.words[from..to];
+        // Longest common subsequence of the run's words and the nearby ones.
+        let mut previous = vec![0_usize; near.len() + 1];
+        for p in run {
+            let said = &self.words[p.index].text;
+            let mut row = vec![0_usize; near.len() + 1];
+            for (j, w) in near.iter().enumerate() {
+                row[j + 1] = if similar(said, &w.text) {
+                    previous[j] + 1
+                } else {
+                    row[j].max(previous[j + 1])
+                };
+            }
+            previous = row;
+        }
+        previous[near.len()] * 4 >= run.len() * 3
+    }
     /// True when a content word was said at or just before `pos`, or only
     /// common words lie between the last content word and the end: the
     /// common words that close the slide then count as its ending.
@@ -342,7 +451,7 @@ impl Tracker {
     }
     /// Lines `work` up against the script after `anchor` and returns the
     /// matched words in order. Every heard word is placed exactly once.
-    fn align(&self, work: &[String], anchor: isize) -> Vec<Pair> {
+    fn align(&mut self, work: &[String], anchor: isize) -> Vec<Pair> {
         let first = (anchor + 1) as usize;
         let m = work.len();
         let n = self.words.len().saturating_sub(first).min(m + AHEAD);
@@ -350,9 +459,14 @@ impl Tracker {
             return vec![];
         }
         let width = n + 1;
-        let mut score = vec![f64::NEG_INFINITY; (m + 1) * width];
-        let mut step = vec![Step::Start; (m + 1) * width];
-        let mut origin = vec![0_u32; (m + 1) * width];
+        let cells = (m + 1) * width;
+        let Scratch { mut score, mut step, mut origin } = std::mem::take(&mut self.scratch);
+        score.clear();
+        score.resize(cells, f64::NEG_INFINITY);
+        step.clear();
+        step.resize(cells, Step::Start);
+        origin.clear();
+        origin.resize(cells, 0_u32);
         score[0] = 0.0;
         for i in 0..=m {
             let mut jump = f64::NEG_INFINITY;
@@ -428,6 +542,9 @@ impl Tracker {
             }
         }
         pairs.reverse();
+        if cells <= SCRATCH_KEEP {
+            self.scratch = Scratch { score, step, origin };
+        }
         pairs
     }
     /// Where the reader went back to: only the new words, aligned against the
@@ -436,8 +553,9 @@ impl Tracker {
         let left = pos.saturating_sub(BACK_WINDOW);
         let n = pos + 1 - left;
         let rows = incoming.len();
-        let mut scores = vec![vec![0.0_f64; n + 1]; rows + 1];
-        let mut runs = vec![vec![Run::default(); n + 1]; rows + 1];
+        // Only the row above and the row being filled are ever read.
+        let mut above = vec![(0.0_f64, Run::default()); n + 1];
+        let mut row = above.clone();
         for i in 1..=rows {
             for j in 1..=n {
                 let here = left + j - 1;
@@ -451,23 +569,22 @@ impl Tracker {
                 } else {
                     3.0
                 };
-                let diagonal = scores[i - 1][j - 1] + gain;
-                let skip = scores[i][j - 1] - 0.65;
-                let adlib = scores[i - 1][j] - 1.4;
+                let diagonal = above[j - 1].0 + gain;
+                let skip = row[j - 1].0 - 0.65;
+                let adlib = above[j].0 - 1.4;
                 let value = 0.0_f64.max(diagonal.max(skip.max(adlib)));
-                scores[i][j] = value;
                 if value == 0.0 {
+                    row[j] = (0.0, Run::default());
                     continue;
                 }
-                let (pi, pj) = if value == diagonal {
-                    (i - 1, j - 1)
+                let (from, mut run) = if value == diagonal {
+                    above[j - 1]
                 } else if value == skip {
-                    (i, j - 1)
+                    row[j - 1]
                 } else {
-                    (i - 1, j)
+                    above[j]
                 };
-                let mut run = runs[pi][pj];
-                if scores[pi][pj] == 0.0 {
+                if from == 0.0 {
                     run = Run {
                         start: here,
                         start_row: i,
@@ -480,12 +597,12 @@ impl Tracker {
                     run.last = here;
                     run.last_row = i;
                 }
-                runs[i][j] = run;
+                row[j] = (value, run);
             }
+            std::mem::swap(&mut above, &mut row);
         }
-        let last = (1..=n)
-            .map(|j| (scores[rows][j], runs[rows][j]))
-            .filter(|(v, _)| *v > 0.0);
+        // After the last swap `above` is the final row.
+        let last = above[1..].iter().copied().filter(|(v, _)| *v > 0.0);
         // A nearby copy of what was said means the reader is still here.
         let mut here = 0.0_f64;
         for (v, r) in last.clone().filter(|(_, r)| r.last + BACK_MIN > pos) {
@@ -594,17 +711,22 @@ impl Cleanup {
                 heard[i] = "one".into();
             }
         }
+        // Each pass decides against the words as they stand before it, then
+        // removes in place (no token is copied).
+        let mut dropped: Vec<bool> = Vec::new();
         let mut pass = |drop: &dyn Fn(&[String], usize) -> bool| {
-            let old = std::mem::take(heard);
-            for (i, t) in old.iter().enumerate() {
-                if drop(&old, i) {
-                    if i < *fresh_from {
-                        *fresh_from -= 1;
-                    }
-                } else {
-                    heard.push(t.clone());
-                }
+            dropped.clear();
+            dropped.extend((0..heard.len()).map(|i| drop(heard, i)));
+            if !dropped.contains(&true) {
+                return;
             }
+            let before = (*fresh_from).min(dropped.len());
+            *fresh_from -= dropped[..before].iter().filter(|d| **d).count();
+            let mut i = 0;
+            heard.retain(|_| {
+                i += 1;
+                !dropped[i - 1]
+            });
         };
         pass(&|h, i| {
             h[i] == "and"
@@ -646,15 +768,19 @@ impl Cleanup {
 /// Short, frequent English words. They still count, but weigh less and can
 /// never justify moving far ahead on their own.
 fn is_common(word: &str) -> bool {
-    const COMMON: &[&str] = &[
-        "a", "an", "and", "are", "as", "at", "be", "but", "by", "do", "for", "from", "had", "has",
-        "have", "he", "her", "him", "his", "i", "if", "in", "is", "it", "its", "it's", "me", "my",
-        "no", "not", "of", "on", "or", "our", "she", "so", "that", "the", "their", "them", "then",
-        "there", "they", "this", "to", "up", "us", "was", "we", "were", "what", "when", "which",
-        "who", "will", "with", "you", "your",
-    ];
-    COMMON.contains(&word)
+    // A `match` compiles to a length switch and a few compares; this runs in
+    // the alignment's inner loop.
+    matches!(
+        word,
+        "a" | "an" | "and" | "are" | "as" | "at" | "be" | "but" | "by" | "do" | "for" | "from"
+            | "had" | "has" | "have" | "he" | "her" | "him" | "his" | "i" | "if" | "in" | "is"
+            | "it" | "its" | "it's" | "me" | "my" | "no" | "not" | "of" | "on" | "or" | "our"
+            | "she" | "so" | "that" | "the" | "their" | "them" | "then" | "there" | "they"
+            | "this" | "to" | "up" | "us" | "was" | "we" | "were" | "what" | "when" | "which"
+            | "who" | "will" | "with" | "you" | "your"
+    )
 }
+/// Same word, or a long word misheard by one letter (edit distance <= 1).
 fn similar(a: &str, b: &str) -> bool {
     if a == UNK || b == UNK {
         return false;
@@ -662,25 +788,33 @@ fn similar(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    let (x, y) = (a, b);
-    let a: Vec<_> = a.chars().collect();
-    let b: Vec<_> = b.chars().collect();
-    if a.len().min(b.len()) < 5 || a.len().abs_diff(b.len()) > 1 {
+    // Runs for every cell of the alignment, so avoid allocating when the
+    // words are plain ASCII (nearly always).
+    let close = if a.is_ascii() && b.is_ascii() {
+        one_edit(a.as_bytes(), b.as_bytes())
+    } else {
+        let a: Vec<char> = a.chars().collect();
+        let b: Vec<char> = b.chars().collect();
+        one_edit(&a, &b)
+    };
+    close && !is_number_word(a) && !is_number_word(b)
+}
+/// True when `a` and `b`, both at least 5 long, differ by at most one
+/// insertion, deletion or substitution.
+fn one_edit<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if short.len() < 5 || long.len() - short.len() > 1 {
         return false;
     }
-    if is_number_word(x) || is_number_word(y) {
-        return false;
+    let prefix = short.iter().zip(long).take_while(|(x, y)| x == y).count();
+    if prefix == long.len() {
+        true
+    } else if short.len() == long.len() {
+        // One substitution: the rest after the first difference must match.
+        short[prefix + 1..] == long[prefix + 1..]
+    } else {
+        // One extra element in `long`, at the first difference.
+        short[prefix..] == long[prefix + 1..]
     }
-    let mut previous: Vec<usize> = (0..=b.len()).collect();
-    for (i, ac) in a.iter().enumerate() {
-        let mut next = vec![i + 1; b.len() + 1];
-        for (j, bc) in b.iter().enumerate() {
-            next[j + 1] = (next[j] + 1)
-                .min(previous[j + 1] + 1)
-                .min(previous[j] + usize::from(ac != bc));
-        }
-        previous = next;
-    }
-    previous[b.len()] <= 1
 }
 

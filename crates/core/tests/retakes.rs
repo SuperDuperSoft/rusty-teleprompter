@@ -199,3 +199,28 @@ fn back_sentence_without_punctuation_goes_to_slide_start() {
     assert_eq!(s.tracker.position, None);
     assert_eq!(s.phase, Phase::Reading);
 }
+
+/// Punctuation or a blank line inside a [cue] is not script text.
+#[test]
+fn punctuation_inside_a_cue_does_not_end_a_sentence() {
+    assert_eq!(starts("We raised [pause 1.5s] $5 million"), vec![0]);
+    assert_eq!(starts("and then [beat.] I said so"), vec![0]);
+    assert_eq!(starts("He said [look up!] Lord help us"), vec![0]);
+    assert_eq!(starts("word [a\n\nb] next"), vec![0]);
+    // Real sentence ends and blank lines around a cue still count.
+    assert_eq!(starts("end. [x] [y.] Next"), vec![0, 1]);
+    assert_eq!(starts("line one\n[pause]\nline two"), vec![0]);
+    assert_eq!(starts("para one\n\n[pause]\n\npara two"), vec![0, 2]);
+    assert_eq!(starts("One.\n[smile]\nTwo"), vec![0, 1]);
+    assert_eq!(starts("open [ bracket. Next one"), vec![0, 2]);
+}
+/// "no" is an abbreviation only before a number ("No. 5").
+#[test]
+fn a_sentence_may_end_in_no() {
+    assert_eq!(starts("The answer is no. We go on."), vec![0, 4]);
+    assert_eq!(starts("I said no! Then left."), vec![0, 3]);
+    assert_eq!(starts("No. Not today."), vec![0, 1]);
+    assert_eq!(starts("Is it no? 5 people say so."), vec![0, 3]);
+    assert_eq!(starts("See No. 5 here"), vec![0]);
+    assert_eq!(starts("Track no. 12 is next. Go."), vec![0, 5]);
+}

@@ -1,102 +1,117 @@
 # Install RustyPrompter
 
-RustyPrompter is a new app. PromptLocal remains installed and its files/data are untouched. RustyPrompter does not need a subscription, account, paid speech API or hosting service.
+RustyPrompter is a separate app from PromptLocal, which stays installed and untouched. No subscription, account, paid speech API or hosting is needed.
 
 ## Windows
 
-1. Extract **RustyPrompter-Windows.zip**. Keep the executable, `web` folder and other extracted files together.
-2. Open **RustyPrompter.exe**. Its local script studio opens in your browser and a small companion status window stays open.
-3. If Windows Firewall asks, allow **Private networks**. Keep the status window open while syncing.
-4. Click **New script** or **Try the example**. Type the words for each slide in its separate editor. Add, duplicate, rename, reorder and delete slides as needed.
+1. Extract **RustyPrompter-Windows.zip**. Keep the executable, the `web` folder and the other files together.
+2. Open **RustyPrompter.exe**. The script studio opens in your browser and a small companion status window stays open (keep it open while syncing).
+3. If Windows Firewall asks, allow **Private networks**.
+4. Click **New script** or **Example**. Write each slide in its own editor; use **+ Add slide**, **Duplicate**, **Delete** and the move arrows to organize slides.
 
-Scripts autosave. **Backup** exports an editable JSON script with its slide structure. **Export text** creates a plain-text copy. **Import** accepts a JSON backup or adds a `.txt` file as one slide. The built-in example is a useful voice-following check.
+Scripts autosave. **Backup** exports an editable JSON script. **Export text** makes a plain-text copy. **Import** accepts a JSON backup, or a `.txt` file as one slide. Limits: 2 MB per file, 500 slides, 100,000 characters per slide. **Read** in the studio reads the script on the PC using the PC microphone (grant it under Windows Settings › Privacy › Microphone).
 
-Your PC database lives at `%LOCALAPPDATA%\RustyPrompter\rustyprompter.redb`. Close the companion before copying this folder for a complete backup. Use JSON Backup for individual scripts. PromptLocal's database is not automatically imported.
+Data: `%LOCALAPPDATA%\RustyPrompter\rustyprompter.redb`. Close the companion before copying the folder as a full backup; use **Backup** for single scripts. PromptLocal's database is not imported.
 
-## Galaxy Tab A7 Lite
+## Galaxy Tab A7 Lite (Android 11 or newer)
 
-1. Copy **RustyPrompter-Android.apk** onto the tablet using USB, OneDrive or your normal transfer method.
-2. Open it in Samsung My Files and allow installation of this APK when Android asks. The application is locally signed, not distributed through Google Play.
-3. Open **RustyPrompter**. Its example script is available before pairing. The first launch prepares the bundled offline English speech model.
-4. Tap **Connect to PC** and enter the address and six-digit code shown in the PC studio. Both devices need the same private Wi-Fi/LAN. The port is **8766**, different from PromptLocal's port.
-5. Open a script, tap **Start**, and grant microphone permission. Voice following runs entirely on the tablet.
+1. Copy **RustyPrompter-Android.apk** to the tablet (USB, OneDrive, etc.).
+2. Open it in Samsung My Files and allow installation when asked. The APK is locally signed, not from Google Play.
+3. Open **RustyPrompter**. The example script works before pairing. First launch prepares the bundled offline English speech model.
+4. Tap **Connect**, enter the **PC IP** and six-digit **Code** shown in the PC studio (Help). Both devices must be on the same private Wi-Fi/LAN. The port is **8766** (PromptLocal uses a different one).
+5. Open a script, tap **Read ›**, then **Start**, and grant microphone permission. Voice following runs entirely on the tablet. **Edit** opens the script editor on the tablet.
 
-Minimum Android version is **Android 11**. The app uses the tablet's Android System WebView to display its bundled Dioxus/Rust interface, so keep that system component updated through your normal Android updates. It does not load the interface from the PC or internet.
+The app displays its bundled Dioxus/Rust interface in Android System WebView, so keep WebView updated. It loads nothing from the PC or the internet.
 
-If the PC shows multiple addresses, choose its Wi-Fi/LAN address. Guest Wi-Fi isolation, VPNs and Windows Firewall can prevent pairing. If the PC's address changes, connect again using the new address. Pairing tokens otherwise survive restarts.
+Pairing troubleshooting: if the PC shows several addresses, use its Wi-Fi/LAN address. Guest Wi-Fi isolation, VPNs and Windows Firewall (Private networks) can block pairing. If the PC's address changes, connect again with the new one. Pairing tokens otherwise survive restarts. A new pairing code is created at each PC launch; already paired tablets don't need it.
 
 ## Reading
 
-- Read naturally. The matcher tolerates skipped words, fillers, short ad-libs and some recognition errors. Silence does not advance a slide.
-- The end of the **spoken text** starts a countdown (**5–4–3–2–1** by default; 1–15 seconds in settings), then the next nonempty slide opens and begins listening automatically.
-- **Retake** restarts the current slide as a new take and ignores speech from before it. **Sentence** steps back one sentence; **Back** goes to the previous slide. **From the top** in the Aa settings sheet restarts the script from the first slide.
-- With **Hold at end of slide** on (settings), the end of a slide waits for you instead of counting down; tap Next to continue.
-- Pause freezes reading or the countdown. Resume continues. Retake, Sentence, Back and Next cancel the countdown.
-- The final slide displays **Finished**. A completed session reopens at the first slide.
-- Drag to scroll manually. Tap a word to resume voice following there. Seeing the bottom of the screen alone never completes a slide.
-- If you skip the entire ending or the recognizer cannot find it confidently, use **Next**.
-- Put nonspoken directions in `[square brackets]`. They remain visible but are ignored by the voice matcher. Empty slides and slides containing only directions are skipped.
-- Settings pause the read and let you change font size, margins, spacing, guide position, orientation, horizontal mirroring and vertical flipping. The countdown mirrors with the script; operator controls remain convenient to use on the tablet itself.
-- Leaving the app stops the microphone and pauses the take. The screen stays awake while RustyPrompter is open.
-- Numbers can be spoken naturally: "John three sixteen" for John 3:16, "five dollars" for $5, "twenty first" for 21st. If you say a number differently from how it is written (for example "two thousand twenty four" for 2024), type the words in the script.
-- The dot by the title lights when the app hears new speech. If you keep speaking without the highlight moving (5 s by default), a **Lost your place?** pill shows the next words, with **Sentence back** and **Dismiss**.
-- The prompter header shows time read and an estimate of time left. Studio shows an estimate per slide and for the whole script; the tablet home list shows minutes per script.
+- Read naturally. Skipped words, fillers, short ad-libs and some recognition errors are tolerated. Silence never advances a slide. A slide completes only when its spoken ending is heard; if the recognizer misses it, tap **Next**.
+- At the end of a slide, a countdown (**Slide countdown (s)**, default 5, 1-15) shows the next slide, which then starts listening automatically. **Now** skips the wait. With **Hold at end** on, the app waits at **Hold** until you tap **Next**.
+- **Retake** restarts the slide as a new take and ignores earlier speech. **Sentence** steps back one sentence. **Back** and **Next** change slide. **Restart script** (in Settings during a read) returns to the first slide. The last slide shows **Done**; **Again** starts over.
+- Pause freezes reading or the countdown. Retake, Sentence, Back and Next cancel the countdown.
+- Drag to scroll. Tap a word to resume voice following there. **↓ Follow** returns to the current word.
+- Put directions in `[square brackets]`: shown but not read. Empty slides and slides with only directions are skipped.
+- Leaving the app stops the microphone and pauses the take. The screen stays awake while the app is open.
+- Numbers are matched as spoken: "John three sixteen" for John 3:16, "five dollars" for $5, "twenty first" for 21st. If you say a number differently from how it's written (e.g. "two thousand twenty four" for 2024), type the words in the script.
+- The dot beside the title lights when new speech is heard. If you keep speaking without the highlight moving, the optional **Lost-place hint** shows `Next: “…”` with **↶ Sentence** and **Dismiss**.
+- The header shows time read and an estimate of time left. The studio shows an estimate per slide and per script.
+- The studio **PREVIEW** and browser preview use manual navigation; offline voice recognition runs in the Android app, and **Read** on the PC uses the PC microphone.
+
+### Settings (Aa)
+
+Opening Settings pauses the read.
+
+| Section | Setting | Notes |
+|---|---|---|
+| Text | **Size**, **Spacing**, **Margins (%)**, **Line position (%)** | Line position is where the current line sits (15-60). |
+| Screen | **Rotation** | Auto, portrait or landscape. |
+| | **Reading line**, **Mirror**, **Flip** | Mirror is horizontal, Flip is vertical. The countdown mirrors with the script. |
+| Slides | **Hold at end** | Wait for **Next** instead of counting down. |
+| | **Slide countdown (s)** | 1-15, default 5. |
+| | **Pre-roll (s)** | 0-10, default 0 (off). See below. |
+| | **Sync flash** | White flash when a take starts after a pre-roll. |
+| Voice | **Mic delay (s)** | 0-2, default 0.8. How far the highlight runs ahead of the microphone, which always hears late. Raise it if the highlight trails your voice, lower it if it gets ahead. |
+| | **Pace (wpm)** | 80-240, default 150. Used for time estimates only. |
+| | **Lost-place hint**, **Hint delay (s)** | Off by default; delay 2-15, default 5. |
+| | **Follow re-reads** | On by default. Moves the highlight back when you re-read earlier text. |
+| | **Volume keys: next / sentence back** | Tablet only, off by default. |
+| | **Script-only vocabulary (beta)** | Tablet only, off by default. Limits recognition to the script's words; restarts the microphone when toggled or when the script changes. Falls back to the full vocabulary with a message for very large scripts or if the model can't build it. |
+
+Older saved settings load with these defaults.
 
 ### Pre-roll
 
-With **Countdown before a take** above 0 in the Aa settings sheet, Start, or resuming a paused reading (and Retake or Sentence during a take, and starting again after Finished), shows a 3-2-1 countdown before listening begins. Resuming a paused end-of-slide countdown or hold does not pre-roll. It ends in a short white **sync flash** (switch off with **White flash when the take starts**) that a separate camera can use to line up audio. **Start now** skips the rest of the countdown; **Cancel** pauses. Pausing during a pre-roll and resuming plays the full pre-roll again. Automatic slide changes never pre-roll, but changing slides during a pre-roll (Next, Back or tapping a slide) restarts it on the new slide, and Next from a paused hold at end of slide reads the next slide with a pre-roll.
+With **Pre-roll (s)** above 0, Start, resuming a paused read, Retake, Sentence and starting again after Done show a countdown before listening begins, ending in a white **Sync flash** (a separate camera can use it to line up audio). **Skip** skips the rest. Pausing during a pre-roll and resuming plays the full pre-roll again. Automatic slide changes never pre-roll; changing slides manually during one restarts it on the new slide. Resuming a paused end-of-slide countdown or hold doesn't pre-roll.
 
-The microphone opens when the pre-roll starts, so the very first time you use voice following, Android's microphone permission prompt appears during the countdown. The prompt pauses the take; once you allow it, the countdown starts over by itself. Speech during the countdown is ignored.
+The microphone opens when the pre-roll starts, so the first time you use voice following, Android's microphone permission prompt appears during the countdown. The prompt pauses the take; once you allow it, the countdown restarts. Speech during the countdown is ignored.
 
 ### Remote keys (clicker, pedal, keyboard)
 
-Pair a Bluetooth clicker or pedal that acts as a keyboard with the tablet (or use a PC keyboard in the browser Preview). Keys work only while the prompter is shown and no settings sheet, help or dialog is open.
+Pair a Bluetooth clicker or pedal that acts as a keyboard with the tablet (or use a PC keyboard in the browser). Keys work only while the prompter is shown and no settings sheet, help or dialog is open.
 
 | Key | Press | Hold (about 1 s) |
 |---|---|---|
-| Page Down, Right arrow, Down arrow, Next track | Start, or next slide | Pause / resume |
-| Page Up, Left arrow, Up arrow, Previous track | Back one sentence | Retake the slide |
+| Page Down, Right, Down, Next track | Start, or next slide | Pause / resume |
+| Page Up, Left, Up, Previous track | Back one sentence | Retake the slide |
 | Space, Enter, Play/Pause | Start or pause | — |
 | Play | Start or resume | — |
 | Pause, B, period (a clicker's blank-screen button) | Pause | — |
-| Volume up / down (only with **Volume keys act as Next and Back** on, tablet only) | Like Page Down / Page Up | Like Page Down / Page Up |
+| Volume up / down (only with **Volume keys: next / sentence back** on; tablet only) | Like Page Down / Page Up | Like Page Down / Page Up |
+| F11 (PC browser) | Full screen | — |
 
-A quick repeat of the same action (within 0.4 s of the last one) is ignored, so a bouncy clicker cannot skip slides, and a second Next right after Start does not cancel the pre-roll. After Finished, Next starts the script again from the first slide. Media keys are reliable on the tablet only; desktop browsers usually keep them for the operating system. A large toast confirms each remote action.
+A repeat of the same action within 0.4 s is ignored, so a bouncy clicker can't skip slides, and a second Next right after Start doesn't cancel the pre-roll. After Done, Next starts again from the first slide. Media keys are reliable on the tablet only; desktop browsers usually keep them for the OS. A large toast confirms each remote action.
 
 ### Record yourself
 
-On the reading screen, tap **🎥**. Your camera shows behind the script, with a dark tint so the words stay easy to read. Tap **⇄** to switch between the front and back camera (the app remembers your choice). Tap the red **REC** button to record and tap it again to stop; the button and the status line show the time.
+On the reading screen, tap **🎥**. The camera shows behind the script with a dark tint. **⇄** switches front/back camera (remembered). Tap the red **REC** button to record and again to stop; it shows the elapsed time.
 
-- The saved video is the camera only. The script is never in the video.
-- **Android:** the first time, allow the camera (and microphone). Videos are MP4 in your gallery under **Movies/RustyPrompter**. Switching to another app stops and saves the recording; the camera comes back when you return.
-- **PC (Read on this PC):** your browser asks for the camera and microphone once. Videos are saved by RustyPrompter.exe into your **Videos\RustyPrompter** folder (MP4 in Edge and Chrome; Firefox makes WebM, which some players can't skip through). Video is saved every second, so closing the browser keeps what was recorded.
-- Leaving the reading screen also stops and saves.
-- Voice following keeps working while you record.
-
-### Reading settings
-
-The Aa settings sheet also has: **Highlight runs ahead (s)** (0–1.5, default 0.6: how far the highlight runs ahead of the microphone, which always hears late; raise it if the highlight trails your voice, lower it if it gets ahead of you), **Countdown before a take (s)** (0 = off, up to 10), **White flash when the take starts**, **Speaking pace (wpm)** for estimates (80–240, default 150), **Show next words if I lose my place** (off by default) and **Show them after (s)** (2–15, default 5), **Follow me when I re-read** (on by default; moves the highlight back when you re-read earlier text), and on the tablet **Volume keys act as Next and Back** (off by default) and **Listen only for this script’s words (beta)** (off by default). It limits recognition to the script's words; it restarts the microphone when switched or when the script changes, and falls back to the full vocabulary with a message for very large scripts or if the model cannot build it. Older saved settings load with these defaults.
-
-### After upgrading from the previous release
-
-Slides containing numbers are now split into words differently, so the reading position saved by the previous release is not restored: the script you were last reading opens at its first slide instead of where you stopped. This happens only once, on the first open after the upgrade.
-
-Desktop **Preview** shows the prompting interface with manual navigation. Offline voice recognition runs in the Android app; the browser preview does not claim to use the PC microphone.
+- The saved video is the camera only; the script is never in it.
+- **Android:** allow camera and microphone the first time. Videos are MP4 in the gallery under **Movies/RustyPrompter**. Switching to another app stops and saves the recording; the camera returns when you come back.
+- **PC (Read):** the browser asks for camera and microphone once. RustyPrompter.exe saves videos to **Videos\RustyPrompter** (MP4 in Edge and Chrome; Firefox makes WebM, which some players can't seek). Video is saved every second, so closing the browser keeps what was recorded. Use Edge or Chrome.
+- Leaving the reading screen also stops and saves. Voice following keeps working while you record.
 
 ## Edits, offline use and privacy
 
-While reading, the tablet keeps the complete current script revision stable, including following slides and countdowns. PC updates wait until Pause or completion. On applying an update, it retains the same slide and finds a unique phrase around the previous reading position; if that position was removed or ambiguous, it resets to that slide's start. If the slide was deleted, it selects the first nonempty slide.
+While reading, the tablet keeps the current script revision stable, including following slides and countdowns. PC edits wait until you pause or finish (the tablet shows **PC edits · pause to apply**). On applying, it stays on the same slide and finds a unique phrase around the previous position; if that text was removed or is ambiguous, it resets to the slide's start. If the slide was deleted, it selects the first non-empty slide. If a script is deleted on the PC, the tablet shows **Script removed on PC**.
 
-After syncing, prompting continues with Wi-Fi off and the PC shut down. Scripts are cached privately on the tablet. Microphone audio is neither recorded nor uploaded. Local sync uses authenticated HTTP/WebSocket traffic on your private LAN; it is not encrypted, and no router port forwarding is needed or supported.
+Tablet edits save on the tablet immediately and sync when connected. If the same script changed on both sides, the tablet's version is kept as a copy.
 
-The PC's **Setup & help** can disconnect paired tablets. Cached scripts remain on the tablet, but it must pair again to receive new edits. A fresh pairing code is created at each PC launch; already paired tablets do not need the new code.
+After syncing, reading continues with Wi-Fi off and the PC shut down. Scripts are cached privately on the tablet. Microphone audio is never recorded or uploaded. Sync uses authenticated HTTP/WebSocket on your private LAN; it is not encrypted, and no router port forwarding is needed or supported.
 
-Keep **RustyPrompter-Signing-Backup.zip** privately backed up. It contains the key and password needed to install future APK upgrades without losing the application's data. Do not publish it.
+**Help** on the PC lists the studio and key reference, plus **Unpair tablets**. Cached scripts stay on an unpaired tablet, but it must pair again to receive edits.
+
+## Upgrading
+
+Slides containing numbers are now split into words differently, so the reading position saved by the previous release is not restored: the last script you read opens at its first slide, once, on first open after the upgrade.
+
+Keep a private copy of **RustyPrompter-Signing-Backup.zip**, which the build writes to `.signing-backup\` in the source folder (never the release folder). It holds the key and password needed to install future APK upgrades without losing app data. Don't publish it. Restore it into `.signing` before building an update if that folder was lost.
 
 ## Physical-device check
 
-Before relying on the app for a shoot, install it on the actual A7 Lite and read for **30 minutes** at your normal microphone distance. Check voice latency, skipped words/sentences, pauses, ad-libs, all four mirror combinations, both orientations, countdown pause/resume and a mid-take PC edit. If you use them, also check your clicker or pedal (press and hold), the pre-roll and sync flash on your camera, and Script vocabulary. These checks require the tablet; automated desktop tests do not replace them.
+Before a shoot, install on the actual A7 Lite and read for **30 minutes** at your normal microphone distance. Check voice latency, skipped words and sentences, pauses, ad-libs, all four mirror combinations, both orientations, countdown pause/resume and a mid-take PC edit. If you use them, also check your clicker or pedal (press and hold), pre-roll and sync flash on your camera, and Script-only vocabulary. Automated desktop tests don't replace this.
 
 ## Rebuild
 
-With Python 3.11 available, run `python scripts\bootstrap.py`, `python scripts\android_tools.py`, then `python scripts\build.py` from the source folder. Tools are downloaded into the parent workspace's `.tools` directory. No global Rust install or PATH edit is needed. Restore the private signing backup into `.signing` before building an update if that folder was lost.
+With Python 3.11, run `python scripts\bootstrap.py`, `python scripts\android_tools.py`, then `python scripts\build.py` from the source folder. Tools download into the parent workspace's `.tools` directory; no global Rust install or PATH edit is needed.

@@ -220,6 +220,21 @@ fn position_saved_with_old_scheme_is_not_restored() {
     assert_eq!(back.words_scheme, WORDS_SCHEME);
 }
 #[test]
+fn position_saved_before_date_years_is_not_restored() {
+    // Scheme 1 read "June 6, 1944" as six number words; it is three now, so
+    // a scheme 1 index would land past the date.
+    assert_eq!(said("June 6, 1944"), "june six nineteen forty four");
+    let text = "On June 6, 1944 the landings began";
+    let old: Position = serde_json::from_str(
+        r#"{"script_id":"s","revision":1,"slide_id":"a","next_word":7,"finished":false,"words_scheme":1}"#,
+    )
+    .unwrap();
+    let mut fresh = session(text);
+    let before = (fresh.tracker.position, fresh.phase);
+    fresh.restore(&old);
+    assert_eq!((fresh.tracker.position, fresh.phase), before);
+}
+#[test]
 fn ordinal_suffix_is_ascii_only() {
     // U+017F (long s) case-folds to "s"; it must not count as "st".
     assert_eq!(said("1ſt"), "1ſt");
@@ -238,4 +253,24 @@ fn decimal_dollars_are_not_cents() {
     let text = "We raised $2.5 million this year";
     let w = words(text);
     assert_eq!(sentence_starts(text, &w), [0]);
+}
+
+/// A year after a month and a day ("June 6, 1944") is read as a year.
+#[test]
+fn year_after_a_month_and_day() {
+    assert_eq!(said("On June 6, 1944 we"), "on june six nineteen forty four we");
+    assert_eq!(said("March 3rd, 2019"), "march third twenty nineteen");
+    assert_eq!(said("Dec 25 1999"), "dec twenty five nineteen ninety nine");
+    assert_eq!(said("July 4,\n1776"), "july four seventeen seventy six");
+    assert_eq!(said("Aug. 15, 1945"), "aug fifteen nineteen forty five");
+    assert_eq!(said("May 5, 2005"), "may five two thousand five");
+    assert_eq!(
+        said("about 6, 1944 people"),
+        "about six one thousand nine hundred forty four people"
+    );
+    assert_eq!(
+        said("In June, 6 people and 1944 others"),
+        "in june six people and one thousand nine hundred forty four others"
+    );
+    assert_eq!(said("1500 people"), "one thousand five hundred people");
 }

@@ -135,12 +135,44 @@ async fn save_and_revision_protection() {
     .await;
     assert_eq!(status, 200);
     assert_eq!(value["revision"], 1);
+    let mut stale = sample.clone();
+    stale.title = "Changed elsewhere".into();
     assert_eq!(
-        request(s, "PUT", &path, Some(json!(sample)), true, false, None)
+        request(s, "PUT", &path, Some(json!(stale)), true, false, None)
             .await
             .0,
         409
     );
+}
+#[test]
+fn a_repeated_save_is_answered_with_the_stored_copy() {
+    let (_d, s) = setup();
+    // The reply to the first save was lost, so the same copy arrives again.
+    for _ in 0..2 {
+        let saved = s.store.save(sample()).unwrap();
+        assert_eq!(saved.revision, 1);
+        assert_eq!(s.store.generation(), 1);
+    }
+    let library = s.store.library().unwrap();
+    assert_eq!((library.generation, library.scripts.len()), (1, 1));
+}
+#[test]
+fn a_recreated_script_never_reuses_a_revision() {
+    let (_d, s) = setup();
+    let first = s.store.save(sample()).unwrap();
+    s.store.delete(&first.id, first.revision).unwrap();
+    // Same id again, as when the studio restores a draft.
+    let mut again = sample();
+    again.title = "Restored".into();
+    let again = s.store.save(again).unwrap();
+    assert_ne!(again.revision, first.revision);
+    // A device still holding the deleted copy cannot overwrite or delete it.
+    let mut old = sample();
+    old.revision = first.revision;
+    old.title = "Old tablet copy".into();
+    assert_eq!(s.store.save(old).unwrap_err().0, StatusCode::CONFLICT);
+    assert_eq!(s.store.delete(&first.id, first.revision).unwrap_err().0, StatusCode::CONFLICT);
+    assert_eq!(s.store.library().unwrap().scripts[0].title, "Restored");
 }
 #[tokio::test]
 async fn edits_preserve_library_order() {
@@ -336,12 +368,14 @@ fn concurrent_saves_do_not_overwrite() {
     let (_d, s) = setup();
     let barrier = Arc::new(std::sync::Barrier::new(2));
     let threads: Vec<_> = (0..2)
-        .map(|_| {
+        .map(|n| {
             let b = barrier.clone();
             let state = s.clone();
             std::thread::spawn(move || {
+                let mut script = sample();
+                script.title = format!("Copy {n}");
                 b.wait();
-                state.store.save(sample()).is_ok()
+                state.store.save(script).is_ok()
             })
         })
         .collect();
@@ -462,7 +496,12 @@ async fn paired_tablet_edits_with_revision_check() {
     assert_eq!(status, 200);
     assert_eq!(saved["revision"], 1);
     // A stale tablet copy never overwrites newer edits.
-    assert_eq!(call("PUT", path.clone(), Some(json!(script)), Some(token.clone())).await.0, 409);
+    let mut stale = script.clone();
+    stale.title = "Stale tablet copy".into();
+    assert_eq!(call("PUT", path.clone(), Some(json!(stale)), Some(token.clone())).await.0, 409);
+    // The same save sent again (its reply was lost) is not a conflict.
+    let (status, again) = call("PUT", path.clone(), Some(json!(script)), Some(token.clone())).await;
+    assert_eq!((status, &again["revision"]), (StatusCode::OK, &json!(1)));
     script.revision = 1;
     script.title = "Edited on tablet".into();
     assert_eq!(call("PUT", path.clone(), Some(json!(script)), Some(token.clone())).await.0, 200);

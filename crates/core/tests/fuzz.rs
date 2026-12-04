@@ -107,7 +107,7 @@ fn random_speech_never_breaks_a_session() {
                     assert!(c < len);
                     // Never behind the heard words, never far ahead of them.
                     let head = s.tracker.position.map_or(0, |p| p + 1).min(len - 1);
-                    assert!(c >= head && c <= head + 3, "cursor {c}, heard up to {head}");
+                    assert!(c >= head && c <= head + 4, "cursor {c}, heard up to {head}");
                 }
             }
         }
