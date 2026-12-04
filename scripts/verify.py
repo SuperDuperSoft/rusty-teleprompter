@@ -21,7 +21,10 @@ with zipfile.ZipFile(dist/'RustyPrompter-Windows.zip')as archive:
     assert not any('qa-tablet'in name for name in archive.namelist())
 with zipfile.ZipFile(dist/'RustyPrompter-Source.zip')as archive:
     assert archive.testzip()is None
-    assert not any('/.signing/'in name or '/.git/'in name or '/.superpowers/'in name or '/target/'in name or name.endswith('local.properties')for name in archive.namelist())
+    assert not any('/.signing/'in name or '/.signing-backup/'in name or '/.git/'in name or '/.superpowers/'in name or '/target/'in name or name.endswith('local.properties')for name in archive.namelist())
+# The signing key and its backup are private: they must never sit beside the files that get shared.
+private=[path.name for path in dist.rglob('*') if path.is_file() and ('signing-backup' in path.name.lower() or path.suffix.lower() in ('.jks','.keystore'))]
+assert not private,'Move private signing files out of dist before sharing it: '+', '.join(private)
 smoke=json.loads((shared/'rustyprompter/packaged-smoke.json').read_text());assert smoke['ok']
 report={'apkSignature':'verified','offlineDioxusBundle':'verified','bundledModelAndNativeLibraries':'verified','nativeWindowsSmoke':'passed','privateSigningMaterialExcludedFromSource':True,'unshippedFixtureAdapterExcluded':True}
 (dist/'VERIFICATION.json').write_text(json.dumps(report,indent=2))

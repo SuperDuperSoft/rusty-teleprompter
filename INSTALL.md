@@ -91,7 +91,7 @@ After syncing, prompting continues with Wi-Fi off and the PC shut down. Scripts 
 
 The PC's **Setup & help** can disconnect paired tablets. Cached scripts remain on the tablet, but it must pair again to receive new edits. A fresh pairing code is created at each PC launch; already paired tablets do not need the new code.
 
-Keep **RustyPrompter-Signing-Backup.zip** privately backed up. It contains the key and password needed to install future APK upgrades without losing the application's data. Do not publish it.
+The build writes **RustyPrompter-Signing-Backup.zip** to `.signing-backup\` in the source folder, never to the release folder. Keep a copy privately backed up somewhere else. It contains the key and password needed to install future APK upgrades without losing the application's data. Do not publish it.
 
 ## Physical-device check
 

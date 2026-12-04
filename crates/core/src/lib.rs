@@ -163,7 +163,11 @@ pub fn words(text: &str) -> Vec<Word> {
 }
 pub(crate) fn cue_re() -> &'static Regex {
     static CUE: OnceLock<Regex> = OnceLock::new();
-    CUE.get_or_init(|| Regex::new(r"\[[\s\S]*?\]").unwrap())
+    // A cue runs to its own ']' and may hold closed cues of its own
+    // ("[pause [2s]]"), but never an open '['. So a '[' that was never
+    // closed is plain text and does not swallow the script up to a later
+    // cue's ']'.
+    CUE.get_or_init(|| Regex::new(r"\[(?:[^\[\]]|\[[^\[\]]*\])*\]").unwrap())
 }
 pub(crate) fn tokens(s: &str) -> Vec<String> {
     words(s).into_iter().map(|w| w.text).collect()
@@ -234,6 +238,9 @@ pub struct Session {
     roll_len: u64,
     /// Runs the on-screen cursor ahead of the heard words.
     lead: Lead,
+    /// Word count of each slide, so navigation and time-left (shown on every
+    /// render) need not re-tokenize the script. Refreshed with `script`.
+    word_counts: Vec<usize>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Position {
@@ -247,10 +254,8 @@ pub struct Position {
 }
 impl Session {
     pub fn new(script: Script) -> Self {
-        let index = script
-            .slides
-            .iter()
-            .position(|s| !words(&s.text).is_empty());
+        let word_counts = Self::count_words(&script);
+        let index = word_counts.iter().position(|&c| c > 0);
         let tracker = Self::new_tracker(
             index.map(|i| script.slides[i].text.as_str()).unwrap_or(""),
             true,
@@ -281,7 +286,14 @@ impl Session {
             last_heard: String::new(),
             roll_len: 0,
             lead: Lead::new(150.0),
+            word_counts,
         }
+    }
+    fn count_words(script: &Script) -> Vec<usize> {
+        script.slides.iter().map(|s| words(&s.text).len()).collect()
+    }
+    fn playable(&self, i: usize) -> bool {
+        self.word_counts.get(i).is_some_and(|&c| c > 0)
     }
     fn new_tracker(text: &str, allow_back: bool) -> Tracker {
         let mut tracker = Tracker::new(text);
@@ -296,17 +308,17 @@ impl Session {
         self.resume
     }
     fn playable_from(&self, start: usize) -> Option<usize> {
-        (start..self.script.slides.len()).find(|i| !words(&self.script.slides[*i].text).is_empty())
+        (start..self.script.slides.len()).find(|&i| self.playable(i))
     }
     pub fn configure(&mut self, settings: &Settings) {
-        self.countdown_ms = (settings.countdown_secs * 1000.0).round() as u64;
+        self.countdown_ms = secs_to_ms(settings.countdown_secs);
         self.hold_at_end = settings.hold_at_end;
-        self.pre_roll_ms = (settings.pre_roll_secs * 1000.0).round() as u64;
+        self.pre_roll_ms = secs_to_ms(settings.pre_roll_secs);
         self.wpm = settings.speaking_wpm;
         self.lead.set_wpm(settings.speaking_wpm);
-        self.lead.set_latency_ms((settings.highlight_lead.clamp(0.0, 1.5) * 1000.0).round() as u64);
+        self.lead.set_latency_ms((settings.highlight_lead.clamp(0.0, 2.0) * 1000.0).round() as u64);
         self.lost_after_ms = if settings.lost_hint_popup {
-            (settings.lost_place_secs * 1000.0).round() as u64
+            secs_to_ms(settings.lost_place_secs)
         } else {
             0
         };
@@ -411,6 +423,10 @@ impl Session {
         // Only "[unk]" means nothing recognisable was said.
         if unk_re().replace_all(text, "").trim().is_empty() {
             self.tracker.last_outcome = Outcome::Idle;
+            // The utterance is over even though its final had no words.
+            if is_final && self.phase == Phase::Reading {
+                self.tracker.end_utterance();
+            }
             return;
         }
         if self.phase.listening() && (is_final || text != self.last_heard) {
@@ -501,6 +517,19 @@ impl Session {
     pub fn cursor(&self) -> Option<usize> {
         self.lead.cursor(&self.tracker, self.talking())
     }
+    /// The smooth reading position `ahead_ms` from now, in words (`n + f` is
+    /// `f` of the way through word `n`), and how fast it is moving in words
+    /// per ms. The prompter scrolls by this so the line being said stays on
+    /// the reading line. None on an empty slide.
+    pub fn flow_after(&self, ahead_ms: u64) -> Option<(f64, f64)> {
+        let talking = self.phase == Phase::Reading && self.talking();
+        let flow = self.lead.flow_after(&self.tracker, ahead_ms, talking)?;
+        let speed = if ahead_ms == 0 { self.lead.flow_speed(&self.tracker, talking) } else {
+            let later = self.lead.flow_after(&self.tracker, ahead_ms + 50, talking)?;
+            ((later - flow) / 50.0).max(0.0)
+        };
+        Some((flow, speed))
+    }
     /// True while new speech arrived within the last HEARD_MS.
     pub fn hearing(&self) -> bool {
         self.phase.listening() && self.heard_ago_ms.is_some_and(|m| m < HEARD_MS)
@@ -573,10 +602,10 @@ impl Session {
             .words
             .len()
             .saturating_sub(self.tracker.position.map_or(0, |p| p + 1));
-        let later: Vec<usize> = self.script.slides
-            [(self.slide_index + 1).min(self.script.slides.len())..]
+        let later: Vec<usize> = self.word_counts
+            [(self.slide_index + 1).min(self.word_counts.len())..]
             .iter()
-            .map(|s| words(&s.text).len())
+            .copied()
             .filter(|c| *c > 0)
             .collect();
         let gap = if self.hold_at_end {
@@ -586,16 +615,18 @@ impl Session {
         };
         let gaps = match (later.len() as u64, phase) {
             (0, _) => 0,
-            (n, Phase::Countdown) => self.remaining_ms + (n - 1) * gap,
-            (n, Phase::Holding) => (n - 1) * gap,
-            (n, _) => n * gap,
+            (n, Phase::Countdown) => self.remaining_ms.saturating_add((n - 1).saturating_mul(gap)),
+            (n, Phase::Holding) => (n - 1).saturating_mul(gap),
+            (n, _) => n.saturating_mul(gap),
         };
         let roll = if phase == Phase::Rolling {
             self.roll_ms
         } else {
             0
         };
-        estimate_ms(here + later.iter().sum::<usize>(), self.wpm) + gaps + roll
+        estimate_ms(here + later.iter().sum::<usize>(), self.wpm)
+            .saturating_add(gaps)
+            .saturating_add(roll)
     }
     pub fn next(&mut self) {
         if let Some(i) = self.playable_from(self.slide_index + 1) {
@@ -609,7 +640,7 @@ impl Session {
     pub fn previous(&mut self) {
         let index = (0..self.slide_index)
             .rev()
-            .find(|i| !words(&self.script.slides[*i].text).is_empty())
+            .find(|&i| self.playable(i))
             .or_else(|| self.playable_from(0));
         if let Some(i) = index {
             self.move_to(i);
@@ -622,7 +653,7 @@ impl Session {
         }
     }
     pub fn jump(&mut self, index: usize) {
-        if index < self.script.slides.len() && !words(&self.script.slides[index].text).is_empty() {
+        if self.playable(index) {
             self.move_to(index);
         }
     }
@@ -641,6 +672,7 @@ impl Session {
         };
         self.roll_ms = 0;
         self.clear_heard();
+        self.lead.moved(&self.tracker);
         if rolling {
             self.enter_roll();
         }
@@ -652,10 +684,7 @@ impl Session {
     /// already within its first two words.
     pub fn back_sentence(&mut self) {
         let next = self.tracker.position.map_or(0, |p| p + 1);
-        let starts = self
-            .slide()
-            .map(|s| sentence_starts(&s.text, &self.tracker.words))
-            .unwrap_or_default();
+        let starts = &self.tracker.sentence_starts;
         let c = starts
             .iter()
             .copied()
@@ -679,6 +708,7 @@ impl Session {
     /// carries on. A slide with no words keeps its phase (nothing to read).
     pub(crate) fn rewind_to(&mut self, next_word: usize, roll: bool) {
         self.tracker.seek(next_word);
+        self.lead.moved(&self.tracker);
         self.remaining_ms = self.countdown_ms;
         self.resume = Phase::Reading;
         self.take += 1;
@@ -704,6 +734,7 @@ impl Session {
         }
         let was_holding = self.phase == Phase::Holding;
         let paused_holding = self.phase == Phase::Paused && self.resume == Phase::Holding;
+        let was_empty = self.tracker.words.is_empty();
         let old_id = self.slide().map(|s| s.id.clone());
         let anchor: Vec<_> = self
             .tracker
@@ -716,11 +747,9 @@ impl Session {
             })
             .unwrap_or_default();
         self.script = update;
-        let found = self
-            .script
-            .slides
-            .iter()
-            .position(|s| Some(&s.id) == old_id.as_ref() && !words(&s.text).is_empty());
+        self.word_counts = Self::count_words(&self.script);
+        let found = (0..self.script.slides.len())
+            .position(|i| Some(&self.script.slides[i].id) == old_id.as_ref() && self.playable(i));
         self.slide_index = found.or_else(|| self.playable_from(0)).unwrap_or(0);
         self.tracker = Self::new_tracker(
             self.slide().map(|s| s.text.as_str()).unwrap_or(""),
@@ -753,10 +782,26 @@ impl Session {
             if paused_holding && keep {
                 self.resume = Phase::Holding;
             }
+        } else if found.is_some()
+            && matches!(self.phase, Phase::Ready | Phase::Paused)
+            && self.tracker.position == self.tracker.words.len().checked_sub(1)
+        {
+            // Nothing is left to read on this slide (the edit arrived during
+            // a paused countdown, say): wait on the next one instead.
+            if let Some(next) = self.playable_from(self.slide_index + 1) {
+                self.slide_index = next;
+                self.tracker =
+                    Self::new_tracker(&self.script.slides[next].text, self.voice_resync);
+            }
         }
         if self.tracker.words.is_empty() {
             self.phase = Phase::Finished;
+        } else if was_empty && self.phase == Phase::Finished {
+            // An empty script was given its first words: it has not been read.
+            self.phase = Phase::Ready;
+            self.elapsed_ms = 0;
         }
+        self.lead.moved(&self.tracker);
         true
     }
     pub fn position(&self) -> Position {
@@ -777,15 +822,19 @@ impl Session {
         {
             return;
         }
-        if let Some(i) = self
-            .script
-            .slides
-            .iter()
-            .position(|s| s.id == saved.slide_id && !words(&s.text).is_empty())
+        if let Some(i) = (0..self.script.slides.len())
+            .position(|i| self.script.slides[i].id == saved.slide_id && self.playable(i))
         {
+            // A slide saved as read to its end (closed during the countdown
+            // or the hold) has nothing left to read: reopen on the next one.
+            let (i, next_word) = match self.playable_from(i + 1) {
+                Some(next) if saved.next_word >= self.word_counts[i] => (next, 0),
+                _ => (i, saved.next_word),
+            };
             self.slide_index = i;
             self.tracker = Self::new_tracker(&self.script.slides[i].text, self.voice_resync);
-            self.tracker.seek(saved.next_word);
+            self.tracker.seek(next_word);
+            self.lead.moved(&self.tracker);
             self.phase = Phase::Ready;
             self.roll_ms = 0;
             self.clear_heard();
@@ -799,6 +848,9 @@ pub struct Settings {
     pub font_size: f64,
     pub margins: f64,
     pub line_spacing: f64,
+    /// Where the reading line sits, in % from the top. Stored under a new
+    /// name so old saved settings (35%, too low) move up to the new default.
+    #[serde(rename = "reading_line")]
     pub guide: f64,
     pub show_guide: bool,
     pub mirror_x: bool,
@@ -818,6 +870,9 @@ pub struct Settings {
     pub script_grammar: bool,
     /// Seconds the highlight runs ahead of the microphone, which always
     /// hears late. More if the highlight trails your voice, less if it leads.
+    /// Stored under a new name so old saved settings (0.6 s, too little for
+    /// most tablets) move up to the new default.
+    #[serde(rename = "voice_lead")]
     pub highlight_lead: f64,
 }
 impl Default for Settings {
@@ -826,7 +881,7 @@ impl Default for Settings {
             font_size: 42.0,
             margins: 7.0,
             line_spacing: 1.4,
-            guide: 35.0,
+            guide: 25.0,
             show_guide: true,
             mirror_x: false,
             mirror_y: false,
@@ -841,7 +896,7 @@ impl Default for Settings {
             voice_resync: true,
             volume_keys: false,
             script_grammar: false,
-            highlight_lead: 0.6,
+            highlight_lead: 0.8,
         }
     }
 }
@@ -855,13 +910,18 @@ impl Settings {
         self.pre_roll_secs = self.pre_roll_secs.clamp(0.0, 10.0);
         self.speaking_wpm = self.speaking_wpm.clamp(80.0, 240.0);
         self.lost_place_secs = self.lost_place_secs.clamp(2.0, 15.0);
-        self.highlight_lead = self.highlight_lead.clamp(0.0, 1.5);
+        self.highlight_lead = self.highlight_lead.clamp(0.0, 2.0);
         if !["auto", "portrait", "landscape"].contains(&self.orientation.as_str()) {
             self.orientation = "auto".into();
         }
     }
 }
 
+/// Seconds from settings as whole ms. Bounded (0 to one hour; NaN is 0) so
+/// corrupt stored settings cannot overflow the time arithmetic.
+fn secs_to_ms(secs: f64) -> u64 {
+    (secs.clamp(0.0, 3600.0) * 1000.0).round() as u64
+}
 pub fn estimate_ms(word_count: usize, wpm: f64) -> u64 {
     (word_count as f64 * 60000.0 / wpm.max(1.0)).round() as u64
 }
@@ -876,9 +936,10 @@ pub fn script_estimate_ms(script: &Script, settings: &Settings) -> u64 {
     let gap = if settings.hold_at_end {
         0
     } else {
-        (settings.countdown_secs * 1000.0).round() as u64
+        secs_to_ms(settings.countdown_secs)
     };
-    estimate_ms(counts.iter().sum(), settings.speaking_wpm) + playable.saturating_sub(1) * gap
+    estimate_ms(counts.iter().sum(), settings.speaking_wpm)
+        .saturating_add(playable.saturating_sub(1).saturating_mul(gap))
 }
 /// Elapsed time as format_duration shows it, but with seconds rounded down,
 /// so the shown second changes exactly when `elapsed_ms / 1000` does.

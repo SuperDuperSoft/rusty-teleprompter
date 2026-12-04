@@ -8,7 +8,7 @@ export function initialize() {
   window.__rustyInitialized = true;
   window.addEventListener("beforeunload", e => { if (window.__rustyDirty) { e.preventDefault(); e.returnValue = ""; } });
   document.addEventListener("visibilitychange", () => { if (document.hidden) window.__rustyEvents.push({type:"pause"}); });
-  window.addEventListener("resize", () => { const word=window.__rustyLastWord; if(window.__rustyFollowing&&word)follow_word(word.index,word.guide,true); });
+  window.addEventListener("resize", () => { if (window.__rustyFollowing && flow) { flow.force = true; kickFlow(); } });
   document.addEventListener("change", async e => {
     if (e.target.id !== "import-file") return;
     const file = e.target.files?.[0]; if (!file) return;
@@ -69,7 +69,15 @@ export function local_set(key, value) { try { if (value) localStorage.setItem(ke
 export function set_dirty(value) { window.__rustyDirty = value; }
 export function viewport_width() { return window.innerWidth || 0; }
 export function reveal_active_chip() {
-  requestAnimationFrame(() => document.querySelector(".slide-chip.active")?.scrollIntoView({block: "nearest", inline: "nearest"}));
+  // Scrolls only the chip strip sideways; scrollIntoView would also scroll the
+  // page, pulling the text being typed out from under the keyboard.
+  requestAnimationFrame(() => {
+    const chip = document.querySelector(".slide-chip.active"), strip = chip?.parentElement;
+    if (!strip) return;
+    const c = chip.getBoundingClientRect(), s = strip.getBoundingClientRect();
+    if (c.left < s.left) strip.scrollLeft -= s.left - c.left;
+    else if (c.right > s.right) strip.scrollLeft += c.right - s.right;
+  });
 }
 export function set_following(value) { window.__rustyFollowing = value; }
 export function uuid() { return crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(16) + "-" + Math.random().toString(16).slice(2); }
@@ -78,14 +86,56 @@ export function download_file(name, text) {
   const a = document.createElement("a"); const url = URL.createObjectURL(new Blob([text],{type:"text/plain;charset=utf-8"}));
   a.href = url; a.download = name; a.click(); setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
-export function follow_word(index, guide, force) {
-  window.__rustyLastWord={index,guide};
-  requestAnimationFrame(() => {
-    const viewport = document.getElementById("script-viewport"), word = document.getElementById("word-"+index);
-    if (!viewport || !word) return;
-    viewport.firstElementChild.style.paddingTop=viewport.clientHeight*guide/100+'px';
-    viewport.scrollTo({top:Math.max(0,word.offsetTop - viewport.clientHeight*guide/100),behavior:force?"instant":"smooth"});
-  });
+// Steady scrolling, like a professional prompter. Rust sends the reading
+// position (words: 12.4 is 40% through word 12) and its speed (words/ms)
+// every ~50 ms; this glides between updates at display rate so the line
+// being said stays on the reading line and the text moves continuously.
+let flow = null, flowFrame = 0, flowY = null, flowLast = 0;
+export function follow_flow(position, speed, guide, force) {
+  flow = {position, speed, guide, at: performance.now(), force: force || !flow || flow.force};
+  kickFlow();
+}
+function kickFlow() { if (!flowFrame) flowFrame = requestAnimationFrame(stepFlow); }
+const wordAt = i => document.getElementById("word-" + i);
+// Pixel offset of position `p` in the text: the top of its line plus the
+// share of that line already read, less half a line, so a line sits centred
+// on the reading line when half said and the text slides up one line over
+// the time it takes to say it.
+function flowOffset(p) {
+  const i = Math.max(0, Math.floor(p)), word = wordAt(i);
+  if (!word) return null;
+  const top = word.offsetTop, same = w => w && Math.abs(w.offsetTop - top) < 3;
+  let first = i;
+  while (first > 0 && same(wordAt(first - 1))) first--;
+  let next = i + 1, w;
+  while ((w = wordAt(next)) && same(w)) next++;
+  const height = w ? w.offsetTop - top : word.offsetHeight;
+  return top + (Math.min(1, Math.max(0, (p - first) / (next - first))) - 0.5) * height;
+}
+function stepFlow(now) {
+  flowFrame = 0;
+  const viewport = document.getElementById("script-viewport");
+  if (!flow || !viewport || !window.__rustyFollowing) { flowY = null; return; }
+  // Run on at the reader's pace between updates, but not far past the last.
+  const p = flow.position + flow.speed * Math.min(now - flow.at, 150);
+  const line = flowOffset(p);
+  if (line === null) return;
+  const pad = viewport.clientHeight * flow.guide / 100;
+  const text = viewport.firstElementChild;
+  if (text.style.paddingTop !== pad + "px") text.style.paddingTop = pad + "px";
+  const target = Math.max(0, line - pad);
+  const dt = Math.min(100, now - (flowLast || now));
+  flowLast = now;
+  if (flow.force || flowY === null || Math.abs(target - flowY) > viewport.clientHeight / 2) {
+    flowY = target; // a jump (new slide, tap, retake): no slow slide
+  } else {
+    flowY += (target - flowY) * Math.min(1, dt / 90);
+  }
+  flow.force = false;
+  viewport.scrollTop = flowY;
+  // Keep animating while moving; rest once settled.
+  if (flow.speed > 0 || Math.abs(target - flowY) > 0.5) flowFrame = requestAnimationFrame(stepFlow);
+  else flowLast = 0;
 }
 export function local_stamp() {
   const d = new Date(), p = n => String(n).padStart(2, "0");

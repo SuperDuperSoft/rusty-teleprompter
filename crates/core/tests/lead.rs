@@ -40,9 +40,9 @@ fn runs_ahead_of_the_heard_words_while_talking() {
     // Time passes with no news from the microphone: the reader reads on.
     s.tick(300);
     assert!(s.cursor() >= Some(2));
-    // But never more than three words past what was heard.
+    // But never more than four words past what was heard.
     s.tick(5000);
-    assert!(s.cursor() <= Some(4));
+    assert!(s.cursor() <= Some(5));
 }
 #[test]
 fn stops_when_the_reader_goes_quiet() {
@@ -55,7 +55,7 @@ fn stops_when_the_reader_goes_quiet() {
     let held = s.cursor();
     s.tick(5000);
     assert_eq!(s.cursor(), held);
-    assert!(held >= at && held <= Some(5));
+    assert!(held >= at && held <= Some(6));
 }
 #[test]
 fn never_slides_back_while_reading_on() {
@@ -86,7 +86,7 @@ fn waits_at_a_new_sentence_for_the_readers_pause() {
     assert_eq!(s.cursor(), Some(6));
     let mut mid = reading();
     mid.speech("welcome to our", false);
-    mid.tick(100);
+    mid.tick(300);
     assert!(mid.cursor() >= Some(4));
 }
 #[test]
@@ -105,6 +105,7 @@ fn highlight_lead_setting_changes_how_far_ahead() {
         let mut s = reading();
         s.configure(&Settings { highlight_lead: lead, ..Settings::default() });
         s.speech("welcome", false);
+        s.tick(150);
         s.cursor().unwrap()
     };
     assert_eq!(at(0.0), 1);

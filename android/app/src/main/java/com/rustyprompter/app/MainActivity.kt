@@ -57,6 +57,7 @@ class MainActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val audioWorker = Executors.newSingleThreadExecutor()
+    private val disk = Executors.newSingleThreadExecutor() // cache writes; never waits behind `worker`'s network calls
     private val prefs by lazy { getSharedPreferences("rustyprompter", MODE_PRIVATE) }
     private val cache by lazy { AtomicFile(File(filesDir, "library.json")) }
     private lateinit var web: WebView
@@ -66,6 +67,7 @@ class MainActivity : Activity() {
     private var recognizer: Recognizer? = null
     private var service: SpeechService? = null
     private var foreground = false
+    private var started = false
     private var destroyed = false
     private var wantedAudio = false
     private var permissionPrompt = false
@@ -120,11 +122,16 @@ class MainActivity : Activity() {
         loading = TextView(this).apply { text="RustyPrompter\n\nLoading…"; textSize=22f; setTextColor(Color.rgb(232,186,140)); gravity=Gravity.CENTER; setBackgroundColor(Color.rgb(16,24,23)) }
         root.addView(loading, FrameLayout.LayoutParams(-1,-1)); setContentView(root)
         web.loadUrl("https://appassets.androidplatform.net/index.html")
-        loadModel(); connect()
+        loadModel()
     }
+    // The PC link lives only while the app is visible, so a backgrounded tablet
+    // never offers its pairing token to whatever owns the saved address.
+    override fun onStart(){super.onStart();started=true;retry=1000;connect()}
+    // The UI uploads tablet edits (with the token) only while it is told "Connected", so say the link is down.
+    override fun onStop(){started=false;epoch++;socket?.close();socket=null;if(connection.startsWith("Connect"))connection("PC offline · reading works offline");super.onStop()}
     inner class Bridge {
         @JavascriptInterface fun initialState(): String {
-            val library = try { JSONObject(cache.openRead().bufferedReader().use { it.readText() }) } catch (_: Exception) { JSONObject.NULL }
+            val library = try { JSONObject(readLibrary()) } catch (_: Exception) { JSONObject.NULL }
             return JSONObject().put("native",true).put("library",library).put("settings",jsonPref("settings")).put("position",jsonPref("position")).put("voiceReady",voiceReady).put("voiceStatus",voiceStatus).put("connection",connection).put("endpoint",prefs.getString("endpoint","")).toString()
         }
         @JavascriptInterface fun command(name:String,payload:String) {
@@ -140,7 +147,7 @@ class MainActivity : Activity() {
                     "grammar" -> { grammar=payload.ifBlank{null}; if(service!=null||building==audioGeneration){stopAudio(false);startAudio()} }
                     "remote" -> try { val value=JSONObject(payload); prompting=value.optBoolean("prompting"); volumeKeys=value.optBoolean("volume"); if(prompting)web.requestFocus() } catch(_:Exception){}
                     "pair" -> try { val value=JSONObject(payload); pair(value.optString("address"),value.optString("code")) } catch (_:Exception){emit(JSONObject().put("type","pair_error").put("message","Check the PC address and code."))}
-                    "save_library" -> try { saveLibrary(JSONObject(payload),false) } catch(_:Exception){}
+                    "save_library" -> disk.execute { try { saveLibrary(JSONObject(payload),false) } catch(_:Exception){} }
                     "push" -> try { push(JSONObject(payload)) } catch(_:Exception){}
                     "delete" -> try { val value=JSONObject(payload); deleteScript(value.getString("id"),value.getLong("revision")) } catch(_:Exception){}
                     "refresh" -> refresh()
@@ -177,13 +184,15 @@ class MainActivity : Activity() {
     private fun connection(message:String){connection=message;emit(JSONObject().put("type","connection").put("message",message))}
     /** Writes the offline cache; `notify` sends it to the UI (PC libraries do, tablet edits already are there). */
     @Synchronized private fun saveLibrary(value:JSONObject,notify:Boolean=true){val clean=JSONObject().put("generation",value.optLong("generation")).put("scripts",value.getJSONArray("scripts"));val stream=cache.startWrite();try{stream.write(clean.toString().toByteArray());cache.finishWrite(stream)}catch(e:Exception){cache.failWrite(stream);throw e};if(notify)emit(clean.put("type","library"))}
+    /** Same lock as saveLibrary: an unlocked AtomicFile.openRead would delete a write in progress. */
+    @Synchronized private fun readLibrary()=cache.openRead().bufferedReader().use{it.readText()}
     /** One authenticated call to the paired PC: (HTTP status, body). Runs on `worker`. */
     private fun device(method:String,path:String,body:String?):Pair<Int,String>{
         val endpoint=prefs.getString("endpoint","").orEmpty();val token=prefs.getString("token","").orEmpty()
         require(endpoint.isNotEmpty()&&token.isNotEmpty()){"Connect this tablet to the PC first."}
         val request=URI("$endpoint$path").toURL().openConnection()as HttpURLConnection
         try{
-            request.requestMethod=method;request.connectTimeout=7000;request.readTimeout=7000;request.setRequestProperty("Authorization","Bearer $token")
+            request.requestMethod=method;request.connectTimeout=7000;request.readTimeout=7000;request.instanceFollowRedirects=false;request.setRequestProperty("Authorization","Bearer $token")
             if(body!=null){request.doOutput=true;request.setRequestProperty("Content-Type","application/json");request.outputStream.use{it.write(body.toByteArray())}}
             val code=request.responseCode;val stream=if(code in 200..299)request.inputStream else request.errorStream
             return code to (stream?.bufferedReader()?.use{it.readText()}?:"")
@@ -225,14 +234,14 @@ class MainActivity : Activity() {
                 val endpoint=URI(uri.scheme,null,uri.host,if(uri.port<0)8766 else uri.port,null,null,null).toString()
                 val request=URI("$endpoint/api/pair").toURL().openConnection()as HttpURLConnection
                 val value:JSONObject
-                try{request.requestMethod="POST";request.connectTimeout=7000;request.readTimeout=7000;request.doOutput=true;request.setRequestProperty("Content-Type","application/json");request.outputStream.use{it.write(JSONObject().put("code",code).toString().toByteArray())};val ok=request.responseCode in 200..299;val text=(if(ok)request.inputStream else request.errorStream).bufferedReader().use{it.readText()};value=JSONObject(text);require(ok){value.optString("detail","Could not pair with PC")}}finally{request.disconnect()}
+                try{request.requestMethod="POST";request.connectTimeout=7000;request.readTimeout=7000;request.doOutput=true;request.setRequestProperty("Content-Type","application/json");request.outputStream.use{it.write(JSONObject().put("code",code).toString().toByteArray())};val ok=request.responseCode in 200..299;val text=(if(ok)request.inputStream else request.errorStream)?.bufferedReader()?.use{it.readText()}?:"";require(ok){detail(text,"Could not pair with PC")};value=try{JSONObject(text).also{it.getString("token");it.getJSONArray("scripts")}}catch(_:org.json.JSONException){throw IllegalArgumentException("That address is not a RustyPrompter PC.")}}finally{request.disconnect()}
                 saveLibrary(value);prefs.edit().putString("endpoint",endpoint).putString("token",value.getString("token")).apply()
                 main.post{if(!destroyed){retry=1000;connect();emit(JSONObject().put("type","paired"))}}
-            }catch(e:Exception){main.post{if(!destroyed){connect();emit(JSONObject().put("type","pair_error").put("message","${e.message}\nCheck Wi-Fi and Windows Firewall."))}}}
+            }catch(e:Exception){main.post{if(!destroyed){connect();emit(JSONObject().put("type","pair_error").put("message","${e.message?:"Could not reach the PC."}\nCheck Wi-Fi and Windows Firewall."))}}}
         }
     }
     private fun connect(){
-        if(destroyed)return
+        if(destroyed||!started)return
         val endpoint=prefs.getString("endpoint","").orEmpty();val token=prefs.getString("token","").orEmpty();epoch++;val generation=epoch;socket?.close();socket=null
         if(endpoint.isEmpty()||token.isEmpty()){connection("Not paired · scripts work offline");return}
         connection("Connecting to PC…")
@@ -372,7 +381,9 @@ class MainActivity : Activity() {
         web.setBackgroundColor(Color.rgb(16,24,23))
     }
     private fun cameraFailed(message: String) {
-        stopRecording(); closeDevice()
+        // Also called straight from framework callbacks, where a throw would kill the process.
+        try { stopRecording() } catch (_: Exception) { discardRecording() }
+        try { closeDevice() } catch (_: Exception) {}
         main.post { if (wantedCamera) { wantedCamera = false; removePreview() } }
         cameraEvent(JSONObject().put("state", "error").put("message", message))
     }
@@ -433,8 +444,10 @@ class MainActivity : Activity() {
         manager.openCamera(id, object : CameraDevice.StateCallback() {
             override fun onOpened(device: CameraDevice) {
                 if (generation != cameraGeneration) { device.close(); return }
-                cameraDevice = device; startPreview()
-                cameraEvent(JSONObject().put("state", "open").put("front", lensFront))
+                try {
+                    cameraDevice = device; startPreview()
+                    cameraEvent(JSONObject().put("state", "open").put("front", lensFront))
+                } catch (e: Exception) { cameraFailed(e.message ?: "Camera problem") }
             }
             override fun onDisconnected(device: CameraDevice) { device.close(); if (generation == cameraGeneration) cameraFailed("The camera was taken by another app.") }
             override fun onError(device: CameraDevice, error: Int) { device.close(); if (generation == cameraGeneration) cameraFailed("Could not open the camera. Close other camera apps and try again.") }
@@ -525,7 +538,7 @@ class MainActivity : Activity() {
         active.release(); recorder = null
         try { recordingFile?.close() } catch (_: Exception) {}; recordingFile = null
         recordingUri?.let { uri ->
-            contentResolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
+            try { contentResolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null) } catch (_: Exception) {}
             // MediaStore renames on a clash; report the name actually saved.
             try { contentResolver.query(uri, arrayOf(MediaStore.Video.Media.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) recordingName = it.getString(0) ?: recordingName } } catch (_: Exception) {}
         }
@@ -546,5 +559,5 @@ class MainActivity : Activity() {
     override fun onResume(){super.onResume();foreground=true;if(wantedAudio)startAudio();if(wantedCamera&&!cameraPrompt)cameraOpen(cameraFront)}
     override fun onPause(){foreground=false;stopAudio(!(permissionPrompt||cameraPrompt));emit(JSONObject().put("type","pause"));if(wantedCamera&&!cameraPrompt)cameraSuspend();super.onPause()}
     override fun onRequestPermissionsResult(code:Int,permissions:Array<out String>,results:IntArray){super.onRequestPermissionsResult(code,permissions,results);if(code==102){cameraPrompt=false;if(results.isEmpty()){if(wantedCamera&&foreground)main.post{cameraOpen(cameraFront)};return};if(wantedAudio&&foreground)startAudio();if(permissions.indexOf(Manifest.permission.CAMERA).let{it>=0&&results[it]==PackageManager.PERMISSION_GRANTED}){if(wantedCamera)cameraOpen(cameraFront)}else{wantedCamera=false;cameraEvent(JSONObject().put("state","error").put("message","Allow camera access in Android settings to record yourself."))}};if(code==101){permissionPrompt=false;if(results.firstOrNull()==PackageManager.PERMISSION_GRANTED){wantedAudio=true;emit(JSONObject().put("type","permission_granted"));startAudio()}else{stopAudio();emit(JSONObject().put("type","audio_error").put("message","Allow microphone access in Android settings to follow your voice. Manual scrolling and Next still work."))}}}
-    override fun onDestroy(){destroyed=true;epoch++;socket?.close();stopAudio();wantedCamera=false;onCamera{stopRecording();closeDevice()};cameraThread?.quitSafely();val loaded=model;model=null;worker.shutdown();audioWorker.execute{loaded?.close()};audioWorker.shutdown();if(::web.isInitialized){web.removeJavascriptInterface("RustyNative");web.destroy()};super.onDestroy()}
+    override fun onDestroy(){destroyed=true;epoch++;socket?.close();stopAudio();wantedCamera=false;onCamera{stopRecording();closeDevice()};cameraThread?.quitSafely();val loaded=model;model=null;worker.shutdown();disk.shutdown();audioWorker.execute{loaded?.close()};audioWorker.shutdown();if(::web.isInitialized){web.removeJavascriptInterface("RustyNative");web.destroy()};super.onDestroy()}
 }

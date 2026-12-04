@@ -29,12 +29,18 @@ def zip_folder(source,target):
         for path in source.rglob('*'):
             if path.is_file():archive.write(path,source.name+'/'+path.relative_to(source).as_posix())
 
+def download(url,archive):
+    """Download to a .part file first, so an interrupted download is never mistaken for the archive."""
+    partial=archive.with_suffix(archive.suffix+'.part')
+    run(['curl.exe','-fLsS','--retry','2',url,'-o',partial])
+    partial.replace(archive)
+
 def model_folder():
     """The small English Vosk model, shared by the PC and Android builds."""
     for folder in [ROOT/'android/app/src/main/assets/model-en-us',ROOT.parent/'android/app/src/main/assets/model-en-us',TOOLS/'model/vosk-model-small-en-us-0.15']:
         if (folder/'am/final.mdl').exists():return folder
     archive=TOOLS/'vosk-model.zip'
-    run(['curl.exe','-fLsS','--retry','2','https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip','-o',archive])
+    download('https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip',archive)
     with zipfile.ZipFile(archive) as z:z.extractall(TOOLS/'model')
     return TOOLS/'model/vosk-model-small-en-us-0.15'
 
@@ -44,7 +50,7 @@ def prepare_voice(target):
     source=TOOLS/'vosk-win64'
     if not all((source/n).exists() for n in names):
         archive=TOOLS/'vosk-win64.zip'
-        run(['curl.exe','-fLsS','--retry','2','https://github.com/alphacep/vosk-api/releases/download/v0.3.45/vosk-win64-0.3.45.zip','-o',archive])
+        download('https://github.com/alphacep/vosk-api/releases/download/v0.3.45/vosk-win64-0.3.45.zip',archive)
         with zipfile.ZipFile(archive) as z:
             for member in z.namelist():
                 if member.rsplit('/',1)[-1] in names:
@@ -62,7 +68,13 @@ web=ROOT/'web-dist'
 if not (web/'index.html').exists():raise RuntimeError('Build the Dioxus UI first; web-dist/index.html is missing.')
 if not args.android_only:
     run(['cargo','build','-p','rusty-companion','--release'])
-    windows=DIST/'RustyPrompter';windows.mkdir(exist_ok=True)
+    windows=DIST/'RustyPrompter'
+    if windows.exists():
+        # Start empty, so files an earlier build left behind are not shipped.
+        resolved=windows.resolve()
+        assert resolved.is_relative_to(DIST.resolve()) and resolved.name=='RustyPrompter'
+        shutil.rmtree(resolved)
+    windows.mkdir()
     shutil.copy2(ROOT/'target/release/rusty-companion.exe',windows/'RustyPrompter.exe')
     shutil.copytree(web,windows/'web',dirs_exist_ok=True)
     for name in ['INSTALL.md','README.md','THIRD_PARTY_NOTICES.md','VALIDATION.md','LICENSE','NOTICE']:
@@ -97,7 +109,16 @@ if not args.windows_only:
     if not (signing/'rustyprompter.jks').exists():run([shared/'jdk/bin/keytool.exe','-genkeypair','-keystore',signing/'rustyprompter.jks','-storepass:env','RUSTYPROMPTER_STORE_PASSWORD','-keypass:env','RUSTYPROMPTER_STORE_PASSWORD','-alias','rustyprompter','-keyalg','RSA','-keysize','3072','-validity','10000','-dname','CN=RustyPrompter local application'])
     run([shared/'gradle-8.11.1/bin/gradle.bat','--no-daemon','--console=plain','lintRelease','assembleRelease'],ROOT/'android')
     shutil.copy2(ROOT/'android/app/build/outputs/apk/release/app-release.apk',DIST/'RustyPrompter-Android.apk')
-    with zipfile.ZipFile(DIST/'RustyPrompter-Signing-Backup.zip','w',zipfile.ZIP_DEFLATED)as z:
+    # The private signing backup is kept out of dist, so sharing the release folder never shares the key.
+    backups=ROOT/'.signing-backup';backups.mkdir(exist_ok=True)
+    legacy=DIST/'RustyPrompter-Signing-Backup.zip'
+    if legacy.exists():
+        # A backup written into dist by an older build is moved out, never deleted.
+        kept=backups/'RustyPrompter-Signing-Backup-from-dist.zip'
+        if kept.exists():raise RuntimeError('Move '+str(legacy)+' somewhere private; dist must not hold the signing backup.')
+        shutil.move(str(legacy),str(kept))
+    with zipfile.ZipFile(backups/'RustyPrompter-Signing-Backup.zip','w',zipfile.ZIP_DEFLATED)as z:
         for path in signing.iterdir():
             if path.is_file():z.write(path,path.name)
+    print('Private signing backup (keep it private, never publish it): '+str(backups/'RustyPrompter-Signing-Backup.zip'),flush=True)
 print('RustyPrompter packages built in '+str(DIST),flush=True)

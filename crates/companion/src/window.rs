@@ -129,7 +129,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                     "{}\nPairing code: {code}\n{linked}",
                     state.addresses().join("\n")
                 );
-                SetWindowTextW(GetDlgItem(hwnd, 11), wide(&text).as_ptr());
+                // Redraw the label only when what it says changed.
+                thread_local!(static SHOWN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+                if SHOWN.with(|shown| shown.replace(text.clone())) != text {
+                    SetWindowTextW(GetDlgItem(hwnd, 11), wide(&text).as_ptr());
+                }
             }
             0
         }

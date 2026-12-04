@@ -17,7 +17,7 @@ extern "C" {
     fn uuid() -> String;
     fn request_import();
     fn download_file(name: &str, text: &str);
-    fn follow_word(index: usize, guide: f64, force: bool);
+    fn follow_flow(position: f64, speed: f64, guide: f64, force: bool);
     fn set_remote(prompting: bool, keys_json: &str);
     fn viewport_width() -> f64;
     fn reveal_active_chip();
@@ -33,6 +33,9 @@ thread_local! {
     /// changes; any change to the session first charges this time to the
     /// state that was current while it passed (see Ui::flush_clock).
     static UNTICKED_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The PC studio has edits not yet written to the `rusty:draft` recovery
+    /// copy. The pump writes it once typing pauses (see Ui::write_draft).
+    static DRAFT_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 /// The camera behind the prompter. The platform runs it and reports back
 /// with `{"type":"camera"}` events; this only tracks what it said.
@@ -110,11 +113,13 @@ impl Ui {
         // text would fit about four words on a line.
         let first_run = boot["settings"].as_object().is_none_or(|o| o.is_empty())
             && local_get("rusty:settings").is_empty();
-        let settings = if first_run && native && viewport_width() < 600.0 {
+        let mut settings = if first_run && native && viewport_width() < 600.0 {
             Settings { font_size: 30.0, ..settings }
         } else {
             settings
         };
+        // Stored or host-supplied values may be out of range (or edited by hand).
+        settings.clamp();
         let library = serde_json::from_value(boot["library"].clone())
             .unwrap_or_else(|_| Library {
                 generation: 0,
@@ -292,6 +297,8 @@ impl Ui {
     }
     fn changed(&mut self) {
         self.dirty = true;
+        // A rejected save is retried once the script is edited again.
+        self.blocked = false;
         self.change += 1;
         self.last_edit = now();
         self.save_status = "Saving…".into();
@@ -302,9 +309,51 @@ impl Ui {
             if !self.unsynced.contains(&self.selected) {
                 self.unsynced.push(self.selected.clone());
             }
-        } else if let Some(s) = self.script() {
-            local_set("rusty:draft", &serde_json::to_string(s).unwrap());
+        } else {
+            // Serialising the whole script on every keystroke is slow for
+            // long scripts; the pump writes the draft when typing pauses.
+            DRAFT_PENDING.with(|c| c.set(true));
         }
+    }
+    /// Writes the recovery draft of the selected script, if one is waiting.
+    fn write_draft(&self) {
+        if DRAFT_PENDING.with(|c| c.replace(false)) {
+            if let Some(s) = self.script() {
+                local_set("rusty:draft", &serde_json::to_string(s).unwrap());
+            }
+        }
+    }
+    /// An emptied title is not saved or uploaded for a few seconds, so the
+    /// field is not refilled with the fallback while a new title is typed.
+    fn title_pending(&self, id: &str, time: f64) -> bool {
+        self.selected == id
+            && time - self.last_edit < 5000.0
+            && self.script().is_some_and(|s| s.title.trim().is_empty())
+    }
+    /// The PC studio's save was refused because the script changed elsewhere
+    /// (tablet edit or delete): keep this PC's version as a new script. The
+    /// original comes back from the companion on the next library refresh.
+    fn fork_studio_conflict(&mut self, id: &str) {
+        let Some(at) = self.library.scripts.iter().position(|s| s.id == id) else {
+            return;
+        };
+        let mut copy = self.library.scripts.remove(at);
+        copy.id = uuid();
+        copy.revision = 0;
+        copy.title = format!("{} (PC copy)", copy.title.chars().take(190).collect::<String>());
+        for slide in &mut copy.slides {
+            slide.id = uuid();
+        }
+        if self.selected == id {
+            self.selected = copy.id.clone();
+        }
+        self.library.scripts.push(copy);
+        self.message =
+            "This script changed somewhere else while you were editing. Your edits here were saved as a copy."
+                .into();
+        // Saves the copy (and its draft); the refresh after that restores
+        // the other version of the original.
+        self.changed();
     }
     fn can_switch(&mut self) -> bool {
         if self.dirty {
@@ -615,7 +664,8 @@ impl Ui {
         native_call("settings", &text);
         if let Some(session) = &mut self.session {
             configure_session(session, &self.settings);
-            follow_word(session.cursor().unwrap_or(0), self.settings.guide, true);
+            let (position, _) = session.flow_after(0).unwrap_or((0.0, 0.0));
+            follow_flow(position, 0.0, self.settings.guide, true);
         }
     }
     fn export(&self, plain: bool) {
@@ -662,10 +712,28 @@ impl Ui {
             }
             match serde_json::from_str::<Script>(text) {
                 Ok(mut s) => {
+                    // The same limits the companion enforces when saving.
+                    if s.slides.len() > 500
+                        || s.slides.iter().any(|sl| sl.text.chars().count() > 100_000)
+                        || s.slides.iter().map(|sl| sl.text.len()).sum::<usize>() > 1_000_000
+                    {
+                        self.message =
+                            "That backup is too large. Use at most 500 slides and 100,000 characters per slide."
+                                .into();
+                        return;
+                    }
                     s.id = uuid();
                     s.revision = 0;
+                    s.title = if s.title.trim().is_empty() {
+                        "Untitled script".into()
+                    } else {
+                        s.title.chars().take(200).collect()
+                    };
                     for slide in &mut s.slides {
                         slide.id = uuid();
+                        if slide.title.chars().count() > 200 {
+                            slide.title = slide.title.chars().take(200).collect();
+                        }
                     }
                     self.selected = s.id.clone();
                     self.selected_slide = 0;
@@ -834,7 +902,12 @@ fn handle_event(ui: &mut Ui, event: &Value) {
         }
         "push_ok" => {
             let id = event["id"].as_str().unwrap_or("");
-            let sent = ui.push_busy.take().filter(|p| p.0 == id).map(|p| p.1);
+            // An answer for some other upload leaves the one in flight alone.
+            let sent = if ui.push_busy.as_ref().is_some_and(|p| p.0 == id) {
+                ui.push_busy.take().map(|p| p.1)
+            } else {
+                None
+            };
             if let Some(s) = ui.library.scripts.iter_mut().find(|s| s.id == id) {
                 s.revision = event["revision"].as_u64().unwrap_or(s.revision);
             }
@@ -853,13 +926,24 @@ fn handle_event(ui: &mut Ui, event: &Value) {
                 ui.fork_conflict(&id);
             } else {
                 ui.message = event["message"].as_str().unwrap_or("Could not sync with the PC.").into();
+                // Retried last, so a script the PC keeps refusing does not
+                // hold up the others waiting behind it.
+                if let Some(at) = ui.unsynced.iter().position(|x| x == &id) {
+                    let failed = ui.unsynced.remove(at);
+                    ui.unsynced.push(failed);
+                    ui.save_unsynced();
+                }
             }
         }
         "delete_ok" => {
             let id = event["id"].as_str().unwrap_or("").to_string();
             ui.remove_local(&id);
         }
-        "pause" => ui.action("pause"),
+        "pause" => {
+            // The page was hidden and may be closed next: save the draft now.
+            ui.write_draft();
+            ui.action("pause");
+        }
         "camera" => ui.camera_event(event),
         "error" | "grammar_error" =>ui.message = event["message"].as_str().unwrap_or("").into(),
         "import" => {
@@ -889,7 +973,8 @@ async fn pump(mut state: Signal<Ui>) {
     let mut last_persist = -2000.0;
     let mut audio = false;
     let mut current_take: Option<(String, u64, u64)> = None;
-    let mut shown_word = None;
+    // The reading position last sent to the scroller (None: jump, not glide).
+    let mut shown_word: Option<(f64, f64)> = None;
     let mut was_following = true;
     // (script id, sync_mark) last seen; a change within one script means a
     // pre-roll just ended.
@@ -901,6 +986,9 @@ async fn pump(mut state: Signal<Ui>) {
     // (script, revision) wanted when it was last worked out.
     let mut grammar_key: Option<Option<(String, u64)>> = None;
     let mut grammar_seen: Option<Option<(String, u64)>> = None;
+    let mut voice_was_ready = false;
+    // Position last written to storage and sent to the tablet shell.
+    let mut last_position = String::new();
     loop {
         gloo_timers::future::TimeoutFuture::new(50).await;
         let time = now();
@@ -974,6 +1062,15 @@ async fn pump(mut state: Signal<Ui>) {
             );
             remote_key = Some(wanted);
         }
+        // The voice engine starts each connection with the full vocabulary
+        // and drops commands sent while it is down, so when it comes (back)
+        // up the grammar is worked out and sent again.
+        let voice_is_ready = state.peek().voice_ready;
+        if voice_is_ready && !voice_was_ready {
+            grammar_key = None;
+            grammar_seen = None;
+        }
+        voice_was_ready = voice_is_ready;
         // Script vocabulary, sent before the mic logic so a fresh start uses it.
         let candidate = {
             let ui = state.peek();
@@ -1054,20 +1151,25 @@ async fn pump(mut state: Signal<Ui>) {
         was_following = follow;
         set_following(follow);
         if let Some(session) = &state.peek().session {
-            // The cursor is the word being said now; it runs ahead of the
-            // microphone, so the text scrolls with the voice, not behind it.
-            let position = session.cursor().unwrap_or(0);
-            if follow && shown_word != Some(position) {
-                follow_word(position, state.peek().settings.guide, shown_word.is_none());
-                shown_word = Some(position);
+            // The flow is where the reader is now, gliding at their pace
+            // ahead of the late microphone. The scroller keeps it on the
+            // reading line and animates between these updates.
+            let pending = UNTICKED_MS.with(|c| c.get());
+            let flow = session.flow_after(pending).unwrap_or((0.0, 0.0));
+            if follow && shown_word != Some(flow) {
+                follow_flow(flow.0, flow.1, state.peek().settings.guide, shown_word.is_none());
+                shown_word = Some(flow);
             }
         }
         if time - last_persist > 1000.0 {
             last_persist = time;
             if let Some(session) = &state.peek().session {
                 let saved = serde_json::to_string(&session.position()).unwrap();
-                local_set("rusty:position", &saved);
-                native_call("position", &saved);
+                if saved != last_position {
+                    local_set("rusty:position", &saved);
+                    native_call("position", &saved);
+                    last_position = saved;
+                }
                 native_call(
                     "status",
                     &json!(
@@ -1103,11 +1205,16 @@ async fn pump(mut state: Signal<Ui>) {
                 (ui.connection.starts_with("Connected") && idle && !ui.dirty && time >= ui.next_push)
                     .then(|| ui.unsynced.first().cloned())
                     .flatten()
+                    .filter(|id| !ui.title_pending(id, time))
             };
             if let Some(id) = push {
                 let mut ui = state.write();
                 match ui.library.scripts.iter().find(|s| s.id == id).cloned() {
-                    Some(script) => {
+                    Some(mut script) => {
+                        // The PC refuses an empty title.
+                        if script.title.trim().is_empty() {
+                            script.title = "Untitled script".into();
+                        }
                         ui.push_busy = Some((id, ui.change, time + 15000.0));
                         ui.next_push = time + 500.0;
                         native_call("push", &serde_json::to_string(&script).unwrap());
@@ -1119,11 +1226,24 @@ async fn pump(mut state: Signal<Ui>) {
                 }
             }
         }
+        if !state.peek().native && time - state.peek().last_edit >= 300.0 {
+            state.peek().write_draft();
+        }
         if !state.peek().native && !state.peek().tablet {
             let save = {
                 let ui = state.peek();
-                if ui.dirty && !ui.blocked && time - ui.last_edit >= 500.0 {
-                    ui.script().cloned().map(|s| (s, ui.change))
+                if ui.dirty
+                    && !ui.blocked
+                    && time - ui.last_edit >= 500.0
+                    && !ui.title_pending(&ui.selected, time)
+                {
+                    ui.script().cloned().map(|mut s| {
+                        // The companion refuses an empty title.
+                        if s.title.trim().is_empty() {
+                            s.title = "Untitled script".into();
+                        }
+                        (s, ui.change)
+                    })
                 } else {
                     None
                 }
@@ -1152,14 +1272,24 @@ async fn pump(mut state: Signal<Ui>) {
                             ui.dirty = false;
                             ui.save_status = "All changes saved".into();
                             ui.message.clear();
+                            DRAFT_PENDING.with(|c| c.set(false));
                             local_set("rusty:draft", "");
                             set_dirty(false);
+                        } else {
+                            // Edited while saving: the draft must carry the
+                            // revision this save produced, or restoring it
+                            // would look like a conflict with our own save.
+                            DRAFT_PENDING.with(|c| c.set(true));
+                            ui.write_draft();
                         }
+                    }
+                    Err(error) if error.contains("newer version") => {
+                        state.write().fork_studio_conflict(&script.id);
                     }
                     Err(error) => {
                         let mut ui = state.write();
-                        ui.blocked = error.contains("newer version")
-                            || error.contains("unique slide");
+                        // Retried when the script is next edited (see changed()).
+                        ui.blocked = error.contains("unique slide");
                         ui.save_status = "Unsaved changes".into();
                         ui.message = error;
                         ui.last_edit = time + 1000.0;
@@ -1168,10 +1298,13 @@ async fn pump(mut state: Signal<Ui>) {
             }
             if time - last_poll >= 2000.0 {
                 last_poll = time;
-                match fetch_json("/api/state", "GET", None).await {
+                // Naming the generation we hold lets the companion leave the
+                // scripts out of the reply when nothing changed.
+                let known = state.peek().library.generation;
+                let url = format!("/api/state?generation={known}");
+                match fetch_json(&url, "GET", None).await {
                     Ok(value) => {
-                        let mut ui = state.write();
-                        ui.addresses = value["addresses"]
+                        let addresses: Vec<String> = value["addresses"]
                             .as_array()
                             .map(|v| {
                                 v.iter()
@@ -1179,8 +1312,8 @@ async fn pump(mut state: Signal<Ui>) {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        ui.code = value["pairingCode"].as_str().unwrap_or("").into();
-                        ui.tablet_status = if let Some(t) = value["tablets"]
+                        let code = value["pairingCode"].as_str().unwrap_or("").to_string();
+                        let tablet_status = if let Some(t) = value["tablets"]
                             .as_array()
                             .and_then(|v| v.first())
                         {
@@ -1194,9 +1327,30 @@ async fn pump(mut state: Signal<Ui>) {
                                 },
                             )
                         } else {
-                            "Waiting for tablet".into()
+                            "Waiting for tablet".to_string()
                         };
-                        if !ui.dirty && !ui.blocked {
+                        // Most polls change nothing; writing the state then
+                        // would re-render the whole studio every two seconds.
+                        let (same, fresh) = {
+                            let ui = state.peek();
+                            (
+                                ui.addresses == addresses
+                                    && ui.code == code
+                                    && ui.tablet_status == tablet_status,
+                                !ui.dirty
+                                    && !ui.blocked
+                                    && value.get("scripts").is_some()
+                                    && value["generation"].as_u64() != Some(ui.library.generation),
+                            )
+                        };
+                        if same && !fresh {
+                            continue;
+                        }
+                        let mut ui = state.write();
+                        ui.addresses = addresses;
+                        ui.code = code;
+                        ui.tablet_status = tablet_status;
+                        if fresh {
                             if let Ok(lib) = serde_json::from_value::<Library>(value) {
                                 ui.receive_library(lib);
                                 if ui.script().is_none() {
@@ -1286,8 +1440,7 @@ fn Studio(mut state: Signal<Ui>) -> Element {
                     {
                         ui.library
                             .scripts
-                            .clone()
-                            .into_iter()
+                            .iter()
                             .map(|item| {
                                 let id = item.id.clone();
                                 let selected = item.id == ui.selected;
@@ -1412,13 +1565,14 @@ fn Studio(mut state: Signal<Ui>) -> Element {
                                     let value = e.value();
                                     state
                                         .write()
-                                        .edit(|s| {
-                                            s.title = if value.trim().is_empty() {
-                                                "Untitled script".into()
-                                            } else {
-                                                value
-                                            };
-                                        });
+                                        .edit(|s| s.title = value);
+                                },
+                                // An emptied title gets its fallback on leaving
+                                // the field, not while a new one is typed.
+                                onblur: move |_| {
+                                    if state.peek().script().is_some_and(|s| s.title.trim().is_empty()) {
+                                        state.write().edit(|s| s.title = "Untitled script".into());
+                                    }
                                 },
                             }
                         }
@@ -1719,8 +1873,7 @@ fn TabletApp(mut state: Signal<Ui>) -> Element {
                 {
                     ui.library
                         .scripts
-                        .clone()
-                        .into_iter()
+                        .iter()
                         .map(|script| {
                             let id = script.id.clone();
                             let words_total: usize = script
@@ -1729,7 +1882,7 @@ fn TabletApp(mut state: Signal<Ui>) -> Element {
                                 .map(|s| words(&s.text).len())
                                 .sum();
                             let slides = script.slides.len();
-                            let minutes = script_estimate_ms(&script, &ui.settings).div_ceil(60000).max(1);
+                            let minutes = script_estimate_ms(script, &ui.settings).div_ceil(60000).max(1);
                             let edit_id = script.id.clone();
                             let unsynced = if ui.paired() && ui.unsynced.contains(&script.id) { " · not synced yet" } else { "" };
                             rsx! {
@@ -1773,6 +1926,8 @@ fn TabletApp(mut state: Signal<Ui>) -> Element {
 /// and upload to the PC when connected (see the tablet branch of `pump`).
 #[component]
 fn TabletEditor(mut state: Signal<Ui>) -> Element {
+    // (script, slide index, slide count) the chip strip was last scrolled for.
+    let revealed = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<(String, usize, usize)>)));
     let ui = state.read().clone();
     let Some(script) = ui.script().cloned() else {
         return rsx! {};
@@ -1799,7 +1954,12 @@ fn TabletEditor(mut state: Signal<Ui>) -> Element {
     };
     let read_id = script.id.clone();
     // A slide just added, duplicated or moved may sit outside the strip.
-    reveal_active_chip();
+    // Only then: this runs on every render, so also on every keystroke.
+    let chip = Some((script.id.clone(), index, script.slides.len()));
+    if *revealed.borrow() != chip {
+        *revealed.borrow_mut() = chip;
+        reveal_active_chip();
+    }
     rsx! {
         main { class: "phone-home phone-edit",
             header { class: "phone-bar",
@@ -1847,13 +2007,14 @@ fn TabletEditor(mut state: Signal<Ui>) -> Element {
                         let value = e.value();
                         state
                             .write()
-                            .edit(|s| {
-                                s.title = if value.trim().is_empty() {
-                                    "Untitled script".into()
-                                } else {
-                                    value
-                                };
-                            });
+                            .edit(|s| s.title = value);
+                    },
+                    // An emptied title gets its fallback on leaving the
+                    // field, not while a new one is typed.
+                    onblur: move |_| {
+                        if state.peek().script().is_some_and(|s| s.title.trim().is_empty()) {
+                            state.write().edit(|s| s.title = "Untitled script".into());
+                        }
                     },
                 }
             }
@@ -2165,8 +2326,18 @@ fn Prompter(mut state: Signal<Ui>) -> Element {
                 div {
                     class: "script-viewport",
                     id: "script-viewport",
-                    onwheel: move |_| state.write().follow = false,
-                    ontouchmove: move |_| state.write().follow = false,
+                    // Only the first event of a manual scroll: every write
+                    // re-renders the whole prompter.
+                    onwheel: move |_| {
+                        if state.peek().follow {
+                            state.write().follow = false;
+                        }
+                    },
+                    ontouchmove: move |_| {
+                        if state.peek().follow {
+                            state.write().follow = false;
+                        }
+                    },
                     div { class: "prompt-text", style: "{text_style}",
                         {
                             parts
@@ -2443,7 +2614,9 @@ fn SettingSwitch(mut state: Signal<Ui>, label: String, field: String, on: bool) 
 }
 #[component]
 fn Overlays(mut state: Signal<Ui>) -> Element {
-    let ui = state.read().clone();
+    // Borrowed, not cloned: this renders on every state write, and a clone
+    // would copy the whole library each time.
+    let ui = state.read();
     let end_text = end_of_slide_text(&ui.settings);
     rsx! {
         // Outside .prompt-mirror, whose transform would confine a fixed child.
@@ -2729,11 +2902,11 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                     h3 { class: "setting-section", "Voice following" }
                     SettingSlider {
                         state,
-                        label: "Highlight runs ahead (s)",
+                        label: "Microphone delay (s) · raise if the text lags your voice",
                         field: "highlight_lead",
                         value: ui.settings.highlight_lead,
                         min: 0.0,
-                        max: 1.5,
+                        max: 2.0,
                         step: 0.1,
                     }
                     SettingSlider {
@@ -2786,7 +2959,7 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                 }
             }
         }
-        if let Some(kind) = ui.confirm {
+        if let Some(kind) = ui.confirm.clone() {
             div { class: "modal-backdrop",
                 div {
                     class: "modal",
@@ -2845,31 +3018,37 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                                             if u.dirty {
                                                 None
                                             } else if action == "unpair" {
-                                                Some(("/api/unpair".into(), "POST"))
+                                                Some((String::from("/api/unpair"), "POST", None))
                                             } else {
                                                 u.script()
                                                     .map(|s| (
                                                         format!("/api/scripts/{}?revision={}", s.id, s.revision),
                                                         "DELETE",
+                                                        Some(s.id.clone()),
                                                     ))
                                             }
                                         };
-                                        if let Some((path, method)) = request {
+                                        if let Some((path, method, deleted)) = request {
+                                            // Closed before the request, so a second
+                                            // click cannot send it again.
+                                            state.write().confirm = None;
                                             match fetch_json(&path, method, None).await {
                                                 Ok(_) => {
-                                                    let mut u = state.write();
-                                                    if action == "script" {
-                                                        let id = u.selected.clone();
+                                                    // The script the request named, not
+                                                    // whatever is selected by now.
+                                                    if let Some(id) = deleted {
+                                                        let mut u = state.write();
                                                         u.library.scripts.retain(|s| s.id != id);
-                                                        u.selected = u
-                                                            .library
-                                                            .scripts
-                                                            .first()
-                                                            .map(|s| s.id.clone())
-                                                            .unwrap_or_default();
-                                                        u.selected_slide = 0;
+                                                        if u.selected == id {
+                                                            u.selected = u
+                                                                .library
+                                                                .scripts
+                                                                .first()
+                                                                .map(|s| s.id.clone())
+                                                                .unwrap_or_default();
+                                                            u.selected_slide = 0;
+                                                        }
                                                     }
-                                                    u.confirm = None;
                                                 }
                                                 Err(e) => state.write().message = e,
                                             }
@@ -2891,7 +3070,7 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                 }
             }
         }
-        if let Some(recovery) = ui.recovery {
+        if let Some(recovery) = &ui.recovery {
             div { class: "modal-backdrop",
                 div {
                     class: "modal",
@@ -2918,14 +3097,32 @@ fn Overlays(mut state: Signal<Ui>) -> Element {
                             onclick: move |_| {
                                 let mut u = state.write();
                                 if let Some(mut s) = u.recovery.take() {
-                                    s.revision = u
-                                        .library
-                                        .scripts
-                                        .iter()
-                                        .find(|x| x.id == s.id)
-                                        .map(|x| x.revision)
-                                        .unwrap_or(0);
-                                    u.library.scripts.retain(|x| x.id != s.id);
+                                    let saved = u.library.scripts.iter().find(|x| x.id == s.id).cloned();
+                                    match saved {
+                                        // Already saved as drafted: nothing to restore.
+                                        Some(x) if x.title == s.title && x.slides == s.slides => {
+                                            local_set("rusty:draft", "");
+                                            u.selected = x.id;
+                                            u.selected_slide = 0;
+                                            return;
+                                        }
+                                        // Changed elsewhere since the draft was written:
+                                        // keep both, the draft as a new script.
+                                        Some(x) if x.revision != s.revision => {
+                                            s.id = uuid();
+                                            s.revision = 0;
+                                            s.title = format!(
+                                                "{} (recovered draft)",
+                                                s.title.chars().take(182).collect::<String>(),
+                                            );
+                                            for slide in &mut s.slides {
+                                                slide.id = uuid();
+                                            }
+                                        }
+                                        Some(_) => u.library.scripts.retain(|x| x.id != s.id),
+                                        // Deleted elsewhere, or never saved.
+                                        None => s.revision = 0,
+                                    }
                                     u.selected = s.id.clone();
                                     u.selected_slide = 0;
                                     u.library.scripts.push(s);

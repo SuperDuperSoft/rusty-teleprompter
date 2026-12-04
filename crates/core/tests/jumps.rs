@@ -251,3 +251,35 @@ fn full_read_of_repetitive_script_tracks_every_sentence() {
     }
     assert_eq!(t.position, Some(t.words.len() - 1));
 }
+
+#[test]
+fn a_misheard_word_does_not_jump_to_a_repeated_phrase_and_back() {
+    // "you" is misheard as "god", which carries the position into "Thank God
+    // for the grace". The reader then really says "thank god for the": that
+    // must not count as proof of a jump to the next "Thank God for the".
+    let text = "Second, I want you to say thank you. Thank God for the grace you have \
+                already received. Thank God for the people in your life. Thank God for this church.";
+    let mut t = Tracker::new(text);
+    speak(&mut t, "second i want you to say thank god");
+    let people = t.words.iter().position(|w| w.text == "people").unwrap();
+    let mut furthest = 0;
+    let mut previous = t.position.unwrap();
+    for partial in [
+        "thank",
+        "thank god",
+        "thank god would",
+        "thank god would the",
+        "thank god for the grace",
+        "thank god for the grace you have",
+        "thank god for the grace you have already received",
+    ] {
+        t.accept(partial, false);
+        let now = t.position.unwrap();
+        assert!(now >= previous, "moved back from {previous} to {now} on {partial:?}");
+        furthest = furthest.max(now);
+        previous = now;
+    }
+    assert!(furthest < people - 4, "jumped ahead to word {furthest}");
+    t.accept("thank god for the grace you have already received", true);
+    assert_eq!(t.position, Some(people - 5), "lands on \"received\"");
+}

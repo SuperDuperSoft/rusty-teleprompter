@@ -45,8 +45,8 @@ html:has(.phone-home),html:has(.prompter),body:has(.phone-home),body:has(.prompt
 .prompter .prompt-mirror{background:#0b1110}
 .prompter .prompt-text{color:#7f8c84;font-weight:500}
 .prompter .spoken-word{color:#f1f3ec;border-bottom:0;border-radius:4px;transition:color .2s}
-.prompter .spoken-word.read-word{color:#6f7c74}
-.prompter .spoken-word.active-word{color:#ffd2ab;background:#e2925f2e;box-shadow:0 0 0 3px #e2925f2e}
+.prompter .spoken-word.read-word{color:#56625b}
+.prompter .spoken-word.active-word{color:#ffd2ab}
 .prompter .cue-text{color:#6f8f86;font-style:italic}
 .prompter .reading-guide{background:#e2925f14;border-left:5px solid var(--accent)}
 .follow-pill{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);z-index:4;background:var(--accent);color:var(--accent-ink);font-weight:650;font-size:15px;border-radius:999px;padding:12px 20px;min-height:48px;box-shadow:0 6px 20px #0008}
@@ -198,7 +198,7 @@ html:has(.camera-on),body:has(.camera-on){background:transparent!important;color
 @media (max-height:520px){.prompt-controls .rec.recording .control-label{display:block;color:#ffb4b4}}
 /* Voice following: the highlighted word is the one being said now; the next two are lifted so the eye can run ahead. */
 .prompter .spoken-word{transition:color .18s,background-color .18s,box-shadow .18s}
-.prompter .spoken-word.soon-word{color:#fff;background:#e2925f17;box-shadow:0 0 0 3px #e2925f17}
+.prompter .spoken-word.soon-word{color:#fff}
 .setting-section{font-size:12px;font-weight:650;letter-spacing:1.4px;text-transform:uppercase;color:var(--accent);margin:26px 0 -4px;padding-top:16px;border-top:1px solid var(--line)}
 .sheet-bar+.setting-section{border-top:0;margin-top:6px;padding-top:0}
 .setting-section+.setting-group{margin-top:14px}
